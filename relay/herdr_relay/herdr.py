@@ -346,7 +346,7 @@ def get_agents_from_host(remote=None, host_id=None, host=None, cancel_event=None
                 tab_name = tab_name or _display_name(p.get("tab_name"))
                 if tab_name:
                     agent["tab_name"] = tab_name
-            activity_title = _activity_title(p.get("activity_title") or p.get("title"))
+            activity_title = _activity_title(p.get("terminal_title_stripped"), p.get("agent"), p.get("cwd"))
             if p.get("agent_status") == "working" and activity_title:
                 agent["activity_title"] = activity_title
             # Newer Herdr builds expose the user-facing start name explicitly.
@@ -463,9 +463,45 @@ def _report_herdr_too_old(*, remote, host_id, host, timeout, cancel_event):
     )
 
 
-def _activity_title(value):
-    """Normalize Herdr's optional title for the relay's concise wire field."""
-    return protocol.public_text(value, protocol.ACTIVITY_TITLE_MAX_CHARS)
+# What a harness appends to its own name in the banner it starts with: "Claude
+# Code", "Codex CLI".
+_BANNER_SUFFIXES = ("", "code", "cli")
+# A shell's own title: `user@host:` before a directory, a home-relative path, or
+# an absolute one at least two segments deep. A bare `/help` is a command, and
+# the `//` of a URL is neither.
+_TITLE_PLACE_RE = re.compile(
+    r"[\w.-]+@[\w.-]+:"
+    r"|(?:^|[\s:=(\"'])(?:~|/[^/\s]+/)"
+)
+
+
+def _activity_title(value, harness, cwd):
+    """The pane's terminal title as a concise wire field, or None when it says nothing.
+
+    A working claude sets its terminal title to what it is doing. A harness that
+    has not (yet) done so leaves its own banner there -- "Claude Code",
+    "OpenCode" -- which only repeats the `agent` field beside it. The banner is
+    the harness's name alone or with a product suffix, compared on letters and
+    digits, so codex and opencode need no per-harness list, and a title that
+    merely starts with the name ("Codex transcripts") survives.
+
+    A harness that sets no title at all leaves the shell's: the cwd, often as
+    `user@host: ~/dir`. That is no activity either, and it would put a login
+    string, or a path the relay withholds, on the wire. A title that names a
+    place on disk is therefore dropped whole rather than trimmed.
+    """
+    title = protocol.public_text(value, maximum=None)
+    if title is None:
+        return None
+    if _TITLE_PLACE_RE.search(title):
+        return None
+    if isinstance(cwd, str) and title == os.path.basename(cwd.rstrip("/")):
+        return None
+    flattened = re.sub(r"[^a-z0-9]", "", title.lower())
+    name = re.sub(r"[^a-z0-9]", "", harness.lower()) if isinstance(harness, str) else ""
+    if name and flattened in {name + suffix for suffix in _BANNER_SUFFIXES}:
+        return None
+    return protocol.public_text(title, protocol.ACTIVITY_TITLE_MAX_CHARS)
 
 
 def _display_name(value):

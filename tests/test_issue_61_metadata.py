@@ -29,7 +29,7 @@ class Issue61MetadataTests(unittest.TestCase):
                 "pane_id": "pane-7", "agent": "claude",
                 "agent_status": "working", "cwd": "/srv/relay",
                 "workspace_id": "ws-1", "tab_id": "ws-1:t1",
-                "title": long_title,
+                "terminal_title_stripped": long_title,
             }],
             "workspaces": [{"workspace_id": "ws-1", "label": "Relay"}],
             "tabs": [{"tab_id": "ws-1:t1", "label": "API", "workspace_id": "ws-1"}],
@@ -43,9 +43,70 @@ class Issue61MetadataTests(unittest.TestCase):
         self.assertEqual(agents[0]["tab_name"], "API")
         self.assertEqual(agents[0]["activity_title"], ("Run focused tests " + "x" * 200)[:160])
 
+    def working_titles(self, rows):
+        """Poll working panes given as (harness, terminal title, cwd) and map pane id to title."""
+        panes = [
+            {"pane_id": f"p{index}", "agent": harness, "agent_status": "working",
+             "cwd": cwd, "terminal_title_stripped": title}
+            for index, (harness, title, cwd) in enumerate(rows)
+        ]
+        snapshot = json.dumps({"result": {"type": "session_snapshot", "snapshot": {"panes": panes}}})
+        with patch.object(herdr_relay.herdr, "run_herdr_checked", return_value=(True, snapshot)):
+            agents, _probe = herdr_relay.herdr.get_agents_from_host()
+        return {agent["pane_id"]: agent.get("activity_title") for agent in agents}
+
+    def test_a_title_that_is_only_the_harness_banner_is_not_activity(self):
+        # Measured on live panes: an idle or freshly started claude titles its
+        # terminal "Claude Code", which says nothing the `agent` field does not.
+        titles = self.working_titles([
+            ("claude", "Claude Code", "/srv/relay"),
+            ("opencode", "OpenCode", "/srv/relay"),
+            ("codex", "codex", "/srv/relay"),
+            ("claude", "Claude Code: fix the poll", "/srv/relay"),
+            ("opencode", "OC | kgateway prod mgmt configuration", "/srv/relay"),
+            ("claude", "Shared theming across release-radar apps", "/srv/relay"),
+            ("codex", "Codex CLI", "/srv/relay"),
+            ("codex", "Codex transcripts", "/srv/relay"),
+            ("claude", "claude-md cleanup", "/srv/relay"),
+        ])
+        self.assertEqual({
+            "p0": None, "p1": None, "p2": None,
+            "p3": "Claude Code: fix the poll",
+            "p4": "OC | kgateway prod mgmt configuration",
+            "p5": "Shared theming across release-radar apps",
+            "p6": None,
+            "p7": "Codex transcripts",
+            "p8": "claude-md cleanup",
+        }, titles)
+
+    def test_a_title_that_names_a_place_on_disk_is_not_activity(self):
+        # A harness that never sets a title leaves the shell's behind: the cwd,
+        # often as `user@host: ~/dir`. That is no activity, and it can carry a
+        # login string or a path the relay otherwise withholds.
+        titles = self.working_titles([
+            ("codex", "~/dotnix", "/home/op/dotnix"),
+            ("codex", "/home/op/dotnix", "/home/op/dotnix"),
+            ("codex", "op@buildbox: ~/dotnix", "/home/op/dotnix"),
+            ("codex", "op@buildbox:/srv/relay", "/srv/relay"),
+            ("codex", "dotnix", "/home/op/dotnix"),
+            ("claude", "Read /etc/herdr/hosts.toml", "/srv/relay"),
+            ("claude", "Rewire ~/notes into the index", "/srv/relay"),
+            ("claude", "Fix relay/herdr_relay/herdr.py", "/srv/relay"),
+            ("claude", "Answer /help and /clear", "/srv/relay"),
+        ])
+        self.assertEqual({
+            "p0": None, "p1": None, "p2": None, "p3": None, "p4": None,
+            "p5": None, "p6": None,
+            "p7": "Fix relay/herdr_relay/herdr.py",
+            "p8": "Answer /help and /clear",
+        }, titles)
+
+    def test_a_harness_name_that_is_not_text_does_not_cost_the_title(self):
+        self.assertEqual({"p0": "Run tests"}, self.working_titles([(7, "Run tests", "/srv/relay")]))
+
     def test_missing_ids_names_and_nonworking_title_are_omitted(self):
         pane_list = json.dumps({"result": {"type": "session_snapshot", "snapshot": {"panes": [
-            {"pane_id": "blocked", "agent": "claude", "agent_status": "blocked", "title": "do not emit"},
+            {"pane_id": "blocked", "agent": "claude", "agent_status": "blocked", "terminal_title_stripped": "do not emit"},
             {"pane_id": "idle", "agent": "claude", "agent_status": "idle", "workspace_id": "", "tab_id": None},
         ]}}})
         with patch.object(herdr_relay.herdr, "run_herdr_checked", return_value=(True, pane_list)):
