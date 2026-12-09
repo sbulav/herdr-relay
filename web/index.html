@@ -402,8 +402,21 @@ const DEMO_RELAY = 'wss://herdr-remote-demo.yyrzrh5wfg.workers.dev';
 const isDemo = location.hostname.includes('herdr-demo.pages.dev');
 const isSelfRelay = !isDemo && !location.hostname.includes('pages.dev') && !location.hostname.includes('localhost');
 const savedUrl = localStorage.getItem('herdr_relay_url') || (isSelfRelay ? autoRelayUrl : (isDemo ? DEMO_RELAY : ''));
-const urlToken = new URLSearchParams(location.search).get('token');
-if (urlToken) localStorage.setItem('herdr_relay_token', urlToken);
+// A `?token=` link sets the relay token. The address bar is history, a shared screenshot or
+// link, and a referrer, so the token leaves it once stored. Only the token goes: the push link
+// (`?pane=`, below) is read from the same address later, and the hash stays too.
+function takeTokenFromAddress() {
+  let url;
+  try { url = new URL(location.href); } catch (e) { return; }
+  if (!url.searchParams.has('token')) return;
+  const token = url.searchParams.get('token');
+  if (token) localStorage.setItem('herdr_relay_token', token);
+  url.searchParams.delete('token');
+  try {
+    history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+  } catch (e) { /* a sandboxed or file:// page: the token stays, the page still starts */ }
+}
+takeTokenFromAddress();
 const savedToken = localStorage.getItem('herdr_relay_token') || '';
 document.getElementById('relayUrl').value = savedUrl;
 document.getElementById('relayToken').value = savedToken;
@@ -458,31 +471,71 @@ function saveAndConnect() {
   toggleSettings();
 }
 
-// Connection
+// --- Connection ---
+// A dropped socket is retried after about a second, so a phone waking from sleep is back at
+// once, then twice as long after each failure up to a cap, so a relay that stays away is not
+// hammered. Jitter only shortens a wait, so phones dropped together do not return together.
+// An open socket resets the wait. There is one socket and at most one pending retry: every
+// connect() cancels the retry, and a socket it replaces no longer speaks for the page.
+const RECONNECT_FIRST_MS = 1000, RECONNECT_MAX_MS = 30000;
+let reconnectAttempts = 0, reconnectTimer = null;
+
+function reconnectDelay(attempt) {
+  const wait = Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** Math.min(attempt, 16));
+  return Math.round(wait * (0.75 + 0.25 * Math.random()));
+}
+
+function scheduleReconnect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, reconnectDelay(reconnectAttempts));
+  reconnectAttempts++;
+}
+
+// A create waiting on the socket that went away will never hear its acknowledgement.
+function abandonPendingCreate() {
+  if (!createPending) return;
+  createPending = false;
+  createOutcomeUnknown = true;
+  createError = 'Connection closed before acknowledgement. Refresh this folder before trying again.';
+  if (newSessionOpen) renderComposer();
+}
+
 function connect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
   let url = localStorage.getItem('herdr_relay_url') || (isSelfRelay ? autoRelayUrl : (isDemo ? DEMO_RELAY : ''));
   if (!url) { showSetup(); return; }
-  if (ws) ws.close();
+  if (ws) { const old = ws; ws = null; old.close(); abandonPendingCreate(); }
   setStatus('connecting');
   // Append token as query param if stored separately
   const token = localStorage.getItem('herdr_relay_token');
   let wsUrl = url;
   if (token) wsUrl += (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
-  ws = new WebSocket(wsUrl);
-  ws.onopen = () => { setStatus('connected'); if(window.cue) cue('ready'); };
-  ws.onclose = () => {
-    setStatus('disconnected');
-    if (createPending) {
-      createPending = false;
-      createOutcomeUnknown = true;
-      createError = 'Connection closed before acknowledgement. Refresh this folder before trying again.';
-      if (newSessionOpen) renderComposer();
-    }
-    setTimeout(connect, 3000);
+  const sock = new WebSocket(wsUrl);
+  ws = sock;
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    reconnectAttempts = 0;
+    setStatus('connected'); if(window.cue) cue('ready');
   };
-  ws.onerror = () => setStatus('disconnected');
-  ws.onmessage = (e) => handleMessage(JSON.parse(e.data));
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    setStatus('disconnected');
+    abandonPendingCreate();
+    scheduleReconnect();
+  };
+  sock.onerror = () => { if (ws === sock) setStatus('disconnected'); };
+  sock.onmessage = (e) => { if (ws === sock) handleMessage(JSON.parse(e.data)); };
 }
+
+// Back on screen or back online: a retry still waiting goes now, and the next one is quick.
+function reconnectNow() {
+  if (document.visibilityState === 'hidden') return;
+  reconnectAttempts = 0;
+  if (reconnectTimer) connect();
+}
+document.addEventListener('visibilitychange', reconnectNow);
+window.addEventListener('online', reconnectNow);
 
 function setStatus(s) {
   const dot = document.getElementById('statusDot');

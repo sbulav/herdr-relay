@@ -8,6 +8,8 @@ from relay import herdr_relay
 
 herdr = herdr_relay.herdr
 
+SESSION_UUID = "0b6f1c2a-3d4e-4f50-8a61-72839a4b5c6d"
+
 
 class HerdrSnapshotTests(unittest.TestCase):
     def setUp(self):
@@ -80,6 +82,33 @@ class HerdrSnapshotTests(unittest.TestCase):
         agents, probe, _calls, _log = self.poll({("api", "snapshot"): (True, json.dumps(body))})
         self.assertTrue(probe["herdr_ready"])
         self.assertEqual(["a"], [agent["pane_id"] for agent in agents])
+
+    def poll_panes(self, panes):
+        body = {"result": {"type": "session_snapshot", "snapshot": {"panes": panes}}}
+        with patch.dict(herdr_relay.state.pane_session_refs, {}, clear=True):
+            agents, probe, _calls, _log = self.poll({("api", "snapshot"): (True, json.dumps(body))})
+            refs = dict(herdr_relay.state.pane_session_refs)
+        self.assertTrue(probe["herdr_ready"])
+        return agents, refs
+
+    def test_a_session_naming_another_harness_than_the_pane_loses_its_ref(self):
+        # A pane relaunched under claude keeps advertising the codex session it had.
+        agents, refs = self.poll_panes([{
+            "pane_id": "w1:p1", "agent": "claude", "agent_status": "idle",
+            "agent_session": {"agent": "codex", "kind": "id", "value": SESSION_UUID},
+        }])
+        self.assertEqual(["claude"], [a["agent"] for a in agents])
+        self.assertEqual({("old-host", "w1:p1"): None}, refs)
+
+    def test_a_pane_naming_no_harness_anywhere_is_not_an_agent(self):
+        agents, refs = self.poll_panes([
+            {"pane_id": "w1:p1", "agent_status": "unknown", "cwd": "/srv/relay"},
+            {"pane_id": "w1:p2", "agent": None, "agent_session": None},
+            {"pane_id": "w1:p3", "agent": "", "agent_session": {"agent": "", "kind": "id", "value": SESSION_UUID}},
+            {"pane_id": "w1:p4", "agent_session": {"agent": 7, "kind": "id", "value": SESSION_UUID}},
+        ])
+        self.assertEqual([], agents)
+        self.assertEqual({}, refs)
 
     def test_completion_seq_comes_from_the_agent_rows(self):
         # Shape observed on herdr 0.9.3: the counter sits on `agents[]`, not on
