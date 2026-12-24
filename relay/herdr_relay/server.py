@@ -12,7 +12,7 @@ except ImportError:
     from websockets.server import serve
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
-from . import catalogs, config, dialogs, herdr, hosts, lifecycle, panes, projects, protocol, push, ratelimit, state, transcripts, transport
+from . import catalogs, checklists, config, dialogs, herdr, hosts, lifecycle, panes, projects, protocol, push, ratelimit, state, transcripts, transport
 from .audit import audit
 from .config import log
 
@@ -331,6 +331,8 @@ async def handle_client(ws):
                         response = protocol.command_error(request_id, "STALE_DIALOG", "Dialog revision is stale")
                     elif dialog["consumed"] or dialog["response_in_flight"]:
                         response = protocol.command_error(request_id, "DIALOG_ALREADY_ANSWERED", "Dialog was already answered")
+                    elif dialog["checklist"] is not None:
+                        response = await _checklist_answer(request_id, pane_key, dialog, msg, ip, device)
                     elif not isinstance(text, str) or not text.strip():
                         response = protocol.command_error(request_id, "INVALID_REQUEST", "text is required")
                     elif len(text) > config.MAX_PROMPT_CHARS:
@@ -418,6 +420,11 @@ async def handle_client(ws):
                 if dialog is not None and (dialog["consumed"] or dialog["response_in_flight"]):
                     # Legacy responses remain unacknowledged, but must still
                     # participate in the same one-winner guard as typed ones.
+                    continue
+                if dialog is not None and dialog["checklist"] is not None:
+                    log.info("Response from %s (%s): pane=%s text=%r", ip, device, pane_id, text)
+                    audit("respond", ip, device, pane_id, f"text={text!r}")
+                    await _legacy_checklist_response(pane_key, dialog, text.strip())
                     continue
                 if dialog is not None:
                     dialog["response_in_flight"] = True
@@ -754,6 +761,76 @@ async def _free_text_answer(request_id, pane_key, dialog, text):
         "dialog_id": dialog["dialog_id"],
         "revision": dialog["revision"],
     })
+
+
+async def _checklist_answer(request_id, pane_key, dialog, msg, ip, device):
+    """Answer a question that takes several answers with all of them at once."""
+    choices = msg.get("choices")
+    text = msg.get("text", "")
+    if not isinstance(choices, list) or not all(isinstance(choice, str) for choice in choices):
+        return protocol.command_error(
+            request_id, "INVALID_REQUEST", "choices is required: this question takes several answers"
+        )
+    if not isinstance(text, str):
+        return protocol.command_error(request_id, "INVALID_REQUEST", "text must be a string")
+    if len(text) > config.MAX_PROMPT_CHARS:
+        return protocol.command_error(request_id, "INVALID_REQUEST", "text is too long")
+    if not choices and not text.strip():
+        return protocol.command_error(request_id, "INVALID_REQUEST", "choices or text is required")
+    answer = dialogs.checklist_answer(dialog, choices, text)
+    if answer is None:
+        return protocol.command_error(request_id, "RESPONSE_NOT_ALLOWED", "Response is not an option for this dialog")
+    log.info("Dialog answers from %s (%s): pane=%s choices=%r text=%r", ip, device, pane_key[1], choices, text)
+    audit("respond_dialog", ip, device, pane_key[1], f"choices={choices!r} text={text!r}")
+    if not await _deliver_checklist(pane_key, dialog, *answer):
+        return protocol.command_error(request_id, "HERDR_FAILED", "Herdr did not submit the response")
+    return protocol.command_ack(request_id, {
+        "pane_id": pane_key[1],
+        "host_id": pane_key[0],
+        "dialog_id": dialog["dialog_id"],
+        "revision": dialog["revision"],
+    })
+
+
+async def _legacy_checklist_response(pane_key, dialog, text):
+    """Toggle one row, or submit what is ticked, for a client without choices."""
+    checklist = dialog["checklist"]
+    if text.lower() == panes.FORM_SUBMIT.lower():
+        await _deliver_checklist(pane_key, dialog, checklist.ticked)
+        return
+    row = next((
+        int(option.split(".", 1)[0]) for option in checklist.options[:-1]
+        if option.lower() == text.lower()
+    ), None)
+    if row is None:
+        # A globally safe response such as "yes" is no answer to this question.
+        return
+    if await _deliver_checklist(pane_key, dialog, checklist.ticked ^ {row}, submit=False):
+        # The buttons carry the marks, and the dialog stays open for the next.
+        await transport.broadcast(dialogs.frame(dialog))
+
+
+async def _deliver_checklist(pane_key, dialog, ticked, text="", *, submit=True):
+    """Claim the dialog, answer it, and say whether the agent took it."""
+    dialog["response_in_flight"] = True
+    try:
+        left = await asyncio.to_thread(
+            checklists.answer, pane_key, state.get(state.pane_remote_map, pane_key),
+            dialog["checklist"], ticked, text, submit=submit,
+        )
+    except checklists.Undelivered as error:
+        log.warning("Checklist answer not delivered: pane=%s: %s", pane_key[1], error)
+        return False
+    except Exception:
+        log.exception("Checklist answer delivery failed: pane=%s", pane_key[1])
+        return False
+    finally:
+        dialog["response_in_flight"] = False
+    if submit:
+        dialog["consumed"] = True
+    else:
+        dialogs.show_checklist(pane_key, dialog, left)
+    return True
 
 
 async def _acknowledged_input(msg, ip, device):

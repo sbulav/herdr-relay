@@ -383,6 +383,20 @@ class NativeContractTests(unittest.TestCase):
         )
         self.assert_contract("blocked_raw_input", self.blocked_frame(prompt))
 
+    def test_blocked_multi_select(self):
+        prompt = (
+            "──────────────────────────────\n"
+            "  Ask · Checks\n\n"
+            "  Which checks should run?\n\n"
+            "  ❯ 1. [ ] Unit\n           fast\n"
+            "    2. [✔] Lint\n           style only\n"
+            "    3. [ ] Fixtures\n           goldens\n"
+            "    4. [ ] Type something else\n"
+            "       Submit\n\n"
+            "  ↑/↓ to navigate · space to toggle · esc to cancel"
+        )
+        self.assert_contract("blocked_multi_select", self.blocked_frame(prompt))
+
     def blocked_frame(self, prompt):
         """The `blocked` frame one poll broadcasts for a pane showing `prompt`."""
         agents = [{

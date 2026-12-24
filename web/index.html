@@ -373,6 +373,7 @@ function panePayload(extra = {}) {
   return {...extra, host_id: activePane.host_id || activePane.host || 'local', pane_id: activePane.pane_id};
 }
 let timeline = [], prevStatuses = {};
+const announcedDialogs = new Set();
 let activeWorkspace = null;
 let createTabRequestId = null;
 let tabError = '';
@@ -675,8 +676,17 @@ function handleMessage(msg) {
   }
   else if (msg.type === 'blocked') {
     const a = agents.find(x => paneKey(x) === paneKey(msg));
+    const dialog = msg.dialog_id && `${paneKey(msg)}/${msg.dialog_id}/${msg.revision}`;
+    // A question already announced comes again when its checkboxes change.
+    const announced = dialog && announcedDialogs.has(dialog);
+    if (dialog) announcedDialogs.add(dialog);
     if (a) { a.status='blocked'; a.prompt=msg.prompt; a.options=msg.options; }
     else agents.push({...msg, status:'blocked'});
+    if (announced) {
+      render();
+      if (activePane && samePane(msg)) renderQuickActions(agents.find(samePane));
+      return;
+    }
     if(window.cue) cue('chime');
     timeline.unshift({project: msg.project, agent: msg.agent, status: 'blocked', time: new Date()});
     if (timeline.length > 100) timeline.pop();
@@ -1257,7 +1267,7 @@ function section(title, color, list) {
 
 function optionClass(o) {
   const s = o.toLowerCase();
-  if (s.includes('yes') || s.includes('approve') || s === 'y' || s.includes('allow once') || s === 'once') return 'btn-yes';
+  if (s === 'submit answers' || s.includes('yes') || s.includes('approve') || s === 'y' || s.includes('allow once') || s === 'once') return 'btn-yes';
   if (s.includes('trust') || s.includes('always')) return 'btn-trust';
   return 'btn-no';
 }

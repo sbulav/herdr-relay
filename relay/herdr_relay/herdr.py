@@ -765,11 +765,14 @@ def read_dialog(pane_id, remote=None, host_id=None):
         ))
         return form.source if form is not None else content
     if panes.menu_is_cut(content):
-        return read_pane(
+        whole = read_pane(
             pane_id, remote=remote, lines=WHOLE_SCREEN_LINES,
             source=DEFAULT_READ_PANE_SOURCE, host_id=host_id,
-        ) or content
-    return content
+        )
+        # A menu that is no question of Claude Code's is whole already.
+        if not panes.numbered_menu(content) or panes.claude_question(whole) is not None:
+            content = whole or content
+    return panes.claude_question(content) or content
 
 
 def read_pane(pane_id, remote=None, lines=30, source=DEFAULT_READ_PANE_SOURCE, host_id=None):
@@ -785,6 +788,8 @@ def read_pane(pane_id, remote=None, lines=30, source=DEFAULT_READ_PANE_SOURCE, h
     raw = _read_pane_raw(pane_id, remote, count, source, host_id)
     meaningful_lines = [
         line for line in raw.splitlines()
-        if line.strip() and not panes.CHROME_RE.search(line)
+        if line.strip() and (
+            not panes.CHROME_RE.search(line) or panes.is_question_footer(line)
+        )
     ]
     return "\n".join(meaningful_lines[-count:])

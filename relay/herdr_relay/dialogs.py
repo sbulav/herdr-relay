@@ -26,6 +26,26 @@ def _prompt_key(prompt, choices, *, agent, project, host):
     )
 
 
+def _checklist_fields(checklist):
+    """What a dialog holds of a checklist that can change while it stands."""
+    return {
+        "checklist": checklist,
+        "choices": list(checklist.choices.values()),
+        # A row that already holds text is ticked like any other. The relay
+        # knows no key that empties it for a new text.
+        "raw_input_allowed": checklist.text_row is not None and not checklist.typed,
+        "free_text_row": checklist.text_row,
+        "text_field_focused": checklist.editing,
+    }
+
+
+def show_checklist(key, dialog, checklist):
+    """Take over the marks and typed text the pane shows now."""
+    dialog.update(_checklist_fields(checklist))
+    if state.get(state.pane_dialogs, key) is dialog:
+        state.pane_response_options[key] = {option.lower() for option in checklist.options}
+
+
 def _valid_observation(value):
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -62,13 +82,27 @@ def ensure(
         "tab_id": tab_id,
         "tab_name": _metadata_value(tab_name) if tab_id else None,
     }
-    prompt_key = _prompt_key(
-        prompt or "", normalized_choices, agent=agent, project=project, host=host
-    )
     key = state.pane_key(host, pane_id)
     current = state.get(state.pane_dialogs, key)
+    checklist = panes.checklist(prompt) if normalized_choices else None
+    earlier = current["checklist"] if current is not None else None
+    if checklist is not None and earlier is not None and earlier.asks_the_same(checklist):
+        checklist = checklist.seen_after(earlier)
+        prompt_key = current["prompt_key"]
+    elif checklist is not None:
+        # The marks, and the text in the row that takes one, are the answer
+        # being given. They are state of the dialog, not another question.
+        prompt_key = json.dumps([host, *checklist.key], ensure_ascii=False, separators=(",", ":"))
+    else:
+        prompt_key = _prompt_key(
+            prompt or "", normalized_choices, agent=agent, project=project, host=host
+        )
     if current is not None and not (prompt or "").strip():
         # A read that failed or came back empty says nothing about the question.
+        return current
+    if current is not None and current["checklist"] is not None and current["response_in_flight"]:
+        # Answering walks through screens that are nobody's question: the open
+        # text field, the review page the relay confirms by itself.
         return current
     if current is not None and current["prompt_key"] == prompt_key:
         current_observation = _valid_observation(current.get("observation"))
@@ -86,12 +120,17 @@ def ensure(
             # Focus moves while the question stands still; delivery reads it.
             # While a delivery runs it owns focus, and a capture taken before
             # its first step would otherwise undo what that step did.
-            if not current["response_in_flight"]:
+            if checklist is not None:
+                show_checklist(key, current, checklist)
+            elif not current["response_in_flight"]:
                 current["text_field_focused"] = panes.text_field_focused(prompt)
             # The footer is outside the identity, so it can arrive after the
             # question did. The capability is only ever gained here: a capture
             # that misses the footer does not take it back from a client.
-            if not current["raw_input_allowed"] and not current["consumed"]:
+            if (
+                checklist is None
+                and not current["raw_input_allowed"] and not current["consumed"]
+            ):
                 row = panes.free_text_row(prompt, current["choices"])
                 if row is not None:
                     current["raw_input_allowed"] = True
@@ -125,6 +164,8 @@ def ensure(
         "raw_input_allowed": free_text_row is not None,
         "free_text_row": free_text_row,
         "text_field_focused": panes.text_field_focused(prompt),
+        # The question takes several answers (see checklists.answer).
+        "checklist": None,
         # How an answer is delivered (see panes.respond_action).
         "form": panes.opencode_form(prompt) is not None,
         "agent": agent,
@@ -137,6 +178,8 @@ def ensure(
     state.pane_dialogs[key] = dialog
     legacy_choices = normalized_choices or panes.TOOL_OPTIONS
     state.pane_response_options[key] = {choice.lower() for choice in legacy_choices}
+    if checklist is not None:
+        show_checklist(key, dialog, checklist)
     return dialog
 
 
@@ -155,6 +198,15 @@ def frame(dialog, *, reduced=False):
         "raw_input_allowed": dialog["raw_input_allowed"],
         "host_id": dialog.get("host", "local"),
     }
+    checklist = dialog["checklist"]
+    if checklist is not None:
+        # `options` are what the legacy `respond` takes: each row with its mark,
+        # which toggles it, and the submit.
+        result["options"] = checklist.options
+        result["multi_select"] = True
+        result["checked"] = [
+            choice for row, choice in checklist.choices.items() if row in checklist.ticked
+        ]
     if not reduced:
         result.update({
             "agent": dialog["agent"],
@@ -198,6 +250,26 @@ def free_text_allowed(dialog, text):
         and not response_allowed(dialog, text)
         and text.isprintable()
     )
+
+
+def checklist_answer(dialog, choices, text):
+    """(rows to tick, text to type) for an answer to a checklist, or None.
+
+    `choices` is every row that is to end up ticked, whatever is ticked now.
+    Text that the pane already holds, from an attempt that got no further, is
+    the row it stands in.
+    """
+    checklist = dialog["checklist"]
+    rows = {choice.lower(): row for row, choice in checklist.choices.items()}
+    ticked = {rows.get(choice.strip().lower()) for choice in choices}
+    if None in ticked:
+        return None
+    text = text.strip()
+    if text and not dialog["raw_input_allowed"]:
+        if text not in (checklist.typed, checklist.rows[-1]):
+            return None
+        return ticked | {len(checklist.rows)}, ""
+    return (ticked, text) if text.isprintable() else None
 
 
 def response_allowed(dialog, text):

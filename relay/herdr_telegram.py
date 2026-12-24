@@ -27,6 +27,8 @@ if not TOKEN:
 
 # State
 pending: dict[int, tuple[str, str]] = {}  # message_id -> (host_id, pane_id)
+# (host_id, pane_id) -> (dialog, message_id) of the question last shown for it
+dialog_messages: dict[tuple[str, str], tuple[tuple, int]] = {}
 agents: list[dict] = []       # current agent list from relay
 prev_statuses: dict[tuple[str, str], str] = {}  # (host_id, pane_id) -> status
 relay_connected = False
@@ -505,15 +507,28 @@ def make_keyboard(host_id: str, pane_id: str, options: list[str] | None) -> Inli
     return InlineKeyboardMarkup(keyboard)
 
 
-async def notify_blocked(app: Application, host_id: str, pane_id: str, agent: str, project: str, prompt: str, options: list[str] | None):
+async def notify_blocked(app: Application, host_id: str, pane_id: str, agent: str, project: str, prompt: str, options: list[str] | None, dialog: tuple | None = None):
     if not CHAT_ID:
         return
     text = f"*{agent}* blocked in `{project}`\n\n```\n{prompt[:400]}\n```"
     keyboard = make_keyboard(host_id, pane_id, options)
+    shown, message_id = dialog_messages.get((host_id, pane_id), (None, None))
+    if dialog is not None and shown == dialog:
+        # The same question with other marks: its buttons change, and nobody
+        # needs a second message about it.
+        try:
+            await app.bot.edit_message_reply_markup(
+                chat_id=int(CHAT_ID), message_id=message_id, reply_markup=keyboard
+            )
+            return
+        except Exception as e:
+            log.info(f"Could not update message {message_id}: {e}")
     msg = await app.bot.send_message(
         chat_id=int(CHAT_ID), text=text, parse_mode="Markdown", reply_markup=keyboard
     )
     pending[msg.message_id] = (host_id, pane_id)
+    if dialog is not None:
+        dialog_messages[(host_id, pane_id)] = (dialog, msg.message_id)
 
 
 # --- Relay listener ---
@@ -578,6 +593,7 @@ async def relay_listener(app: Application):
                             project=msg.get("project", ""),
                             prompt=msg.get("prompt", ""),
                             options=msg.get("options"),
+                            dialog=(msg["dialog_id"], msg.get("revision")) if msg.get("dialog_id") else None,
                         )
         except Exception as e:
             relay_connected = False
