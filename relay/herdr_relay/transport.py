@@ -298,10 +298,9 @@ async def _poll_once():
         (state.pane_key(a.get("host_id") or a.get("host", "local"), a["pane_id"]) for a in blocked_agents),
         await asyncio.gather(*(
             asyncio.to_thread(
-                herdr.read_pane,
+                herdr.read_dialog,
                 a["pane_id"],
                 remote=a.get("remote"),
-                source="visible",
                 host_id=a.get("host_id") or a.get("host", "local"),
             )
             for a in blocked_agents
@@ -335,7 +334,7 @@ async def _poll_once():
             if state.get(state.last_statuses, key) != "blocked":
                 await push.send_web_push(
                     title=f"🐑 {a['project']} blocked",
-                    body=content[:120],
+                    body=(dialog["prompt"] if dialog["form"] else content)[:120],
                     url=f"/?pane={pid}&host_id={host_id}",
                     tag=f"herdr-blocked:{host_id}:{pid}",
                 )
@@ -487,10 +486,9 @@ async def _handle_pushed_event(event):
             # Same 15s ssh-backed call the poll loop offloads (#26). Handle it
             # in a child task so it cannot delay operation transitions behind it.
             content = await asyncio.to_thread(
-                herdr.read_pane,
+                herdr.read_dialog,
                 pane_id,
                 remote=remote,
-                source="visible",
                 host_id=key[0],
             )
         else:

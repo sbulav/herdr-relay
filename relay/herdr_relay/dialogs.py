@@ -67,6 +67,9 @@ def ensure(
     )
     key = state.pane_key(host, pane_id)
     current = state.get(state.pane_dialogs, key)
+    if current is not None and not (prompt or "").strip():
+        # A read that failed or came back empty says nothing about the question.
+        return current
     if current is not None and current["prompt_key"] == prompt_key:
         current_observation = _valid_observation(current.get("observation"))
         observation_changed = (
@@ -118,10 +121,12 @@ def ensure(
         "observation": observation,
         "choices": normalized_choices,
         # Arbitrary text is claimed only where the relay knows how to deliver
-        # it: a Claude Code question's "Type something." row (#72).
+        # it: the free text row of a Claude Code (#72) or OpenCode question.
         "raw_input_allowed": free_text_row is not None,
         "free_text_row": free_text_row,
         "text_field_focused": panes.text_field_focused(prompt),
+        # How an answer is delivered (see panes.respond_action).
+        "form": panes.opencode_form(prompt) is not None,
         "agent": agent,
         "project": project,
         "host": host,

@@ -6,6 +6,8 @@ the reason a client cannot send arbitrary text or keys to a pane.
 """
 import re
 import textwrap
+import unicodedata
+from dataclasses import dataclass
 
 # Kiro CLI free-text permission menus
 TOOL_OPTIONS = ["yes, single permission", "trust, always allow", "no (tab to edit)"]
@@ -54,9 +56,11 @@ MENU_RULE_RE = re.compile(r"^[\u2500-\u257f\u2014\u2013\-=_]{3,}$")
 # The row Claude Code appends to every AskUserQuestion menu. Choosing it turns
 # the row into an inline text field; the menu itself stays on screen.
 FREE_TEXT_ROW_RE = re.compile(r"^(\d{1,2})\. type something\.?$", re.IGNORECASE)
-# Bullet-style free-text options: "> yes, single permission" or "• Allow once"
+# Bullet-style free-text options: "> yes, single permission" or "• Allow once".
+# Not one drawn far to the right: that is a sidebar (OpenCode lists its MCP
+# servers there), and it stays on screen whatever the agent is waiting on.
 BULLET_OPT_RE = re.compile(
-    r"(?:^|\n)[ \t]*(?:[❯>•*-]|\[\s?\])[ \t]+([A-Za-z][^\n]{0,80})"
+    r"(?:^|\n)[ \t]{0,39}(?:[❯>•*-]|\[\s?\])[ \t]+([A-Za-z][^\n]{0,80})"
 )
 CHROME_RE = re.compile(
     r"^[\s\u2500-\u259f⬝_—|◔◑◕●]+$"
@@ -283,13 +287,18 @@ def _question_footer(text):
 
 
 def free_text_row(text, choices):
-    """The row number of a Claude Code question's "Type something." field, or None.
+    """The row number of a question's free text field, or None.
 
-    The field is offered only on the question menu itself: the row must be
+    Claude Code calls it "Type something.", OpenCode "Type your own answer".
+
+    Claude Code offers the field only on the question menu itself: the row must be
     one of the detected `choices` and the menu's own "Enter to select" footer
     must be on screen. Once text is typed into the field the row shows that
     text instead, so a half-typed answer is not offered as free text again.
     """
+    form = opencode_form(text)
+    if form is not None:
+        return form.custom_row
     if _question_footer(text) is None:
         return None
     for choice in choices or ():
@@ -300,13 +309,16 @@ def free_text_row(text, choices):
 
 
 def text_field_focused(text):
-    """True while a Claude Code question's text field has focus.
+    """True while a question's text field has focus.
 
-    The footer gains "ctrl+g to edit in <editor>" exactly then; the editor
+    Claude Code's footer gains "ctrl+g to edit in <editor>" exactly then; the editor
     name is the reader's $EDITOR, so only the invariant half is matched, and
     only on the footer line itself. With the field focused a digit is typed
     into it instead of picking a row.
     """
+    form = opencode_form(text)
+    if form is not None:
+        return form.editing
     footer = _question_footer(text)
     return footer is not None and "ctrl+g to edit in" in footer
 
@@ -358,6 +370,149 @@ def _opencode_options(text):
     return None
 
 
+# OpenCode's question form (`packages/tui/.../session/form.tsx`): a block with a
+# heavy left border holding a title, the question, its rows and this footer.
+# `↑↓ select` is there only while a row can be picked, and `esc close` only
+# while the custom answer is being typed.
+FORM_BORDER_RE = re.compile(r"^\s*┃(.*)$")
+FORM_FOOTER_RE = re.compile(
+    r"^(?P<tab>⇆ tab\s+)?(?P<arrows>↑↓ (?:select|scroll)\s+)?enter (?P<action>\S+).*\besc (?P<esc>dismiss|close)\b"
+)
+FORM_ROW_RE = re.compile(r"^(\d{1,2})\.\s+(.*)$")
+FORM_CHECKBOX_RE = re.compile(r"^\[[ ✓]\]")
+FORM_TAB_ROW_RE = re.compile(r"\S {2,}Submit$")
+FORM_TITLE_RE = re.compile(r"^Questions?$")
+FORM_CUSTOM_LABEL = "Type your own answer"
+FORM_SUBMIT = "Submit answers"
+# The sidebar is drawn to the right of the form, on the same screen rows.
+FORM_SIDEBAR_COLUMN = 40
+# Rows are answered by their digit, so OpenCode itself binds only these.
+FORM_LAST_DIGIT = 9
+
+
+@dataclass(frozen=True)
+class OpenCodeForm:
+    """One page of an OpenCode question form, without its border or sidebar."""
+
+    question: tuple  # lines above the rows, blank ones included
+    choices: tuple  # `N. label description`, or the review page's submit
+    custom_row: int | None  # the row that takes typed text
+    editing: bool  # the custom answer is being typed
+    source: str  # the screen lines the form was read from
+
+
+def _columns(text):
+    return sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
+
+
+def _without_sidebar(line, column):
+    """`line` cut where the sidebar starts, measured in terminal columns."""
+    if column is None:
+        return line.rstrip()
+    for gap in re.finditer(r"\s+(?=\S)", line):
+        if _columns(line[:gap.end()]) >= column:
+            return line[:gap.start()].rstrip()
+    return line.rstrip()
+
+
+def opencode_form(text):
+    """The OpenCode question form that ends the screen, or None.
+
+    The form is the bordered block above its own footer. Nothing else on the
+    screen belongs to it: not the sidebar, whose bullets otherwise read as a
+    menu, and not a transcript block that quotes a form further up.
+    """
+    if "┃" not in (text or ""):
+        return None
+    lines = text.splitlines()
+    end = footer = None
+    for index in range(len(lines) - 1, -1, -1):
+        match = FORM_BORDER_RE.match(lines[index])
+        if match is None:
+            continue
+        inner = match.group(1)
+        indent = len(inner) - len(inner.lstrip())
+        if not inner.strip() or indent >= FORM_SIDEBAR_COLUMN:
+            continue
+        end, footer = index, FORM_FOOTER_RE.match(inner.strip())
+        break
+    if footer is None:
+        return None
+    # The row under the footer is empty but for the sidebar's last line, so it
+    # is the one place that shows which column the sidebar starts in.
+    column = None
+    if end + 1 < len(lines):
+        below = FORM_BORDER_RE.match(lines[end + 1])
+        if below and below.group(1).strip():
+            column = len(below.group(1)) - len(below.group(1).lstrip())
+    top = end
+    while top > 0 and FORM_BORDER_RE.match(lines[top - 1]):
+        top -= 1
+    body = [
+        _without_sidebar(FORM_BORDER_RE.match(line).group(1), column) for line in lines[top:end]
+    ]
+    body = [line[indent:] if not line[:indent].strip() else line.strip() for line in body]
+
+    editing = footer["esc"] == "close"
+    selecting = editing or (footer["arrows"] or "").startswith("↑↓ select")
+    rows, first = _form_rows(body, editing) if selecting else ([], len(body))
+    question = body[:first]
+    if question and FORM_TITLE_RE.match(next((line for line in question if line), "")):
+        question = question[next(i for i, line in enumerate(question) if line) + 1:]
+    if footer["tab"]:
+        question = [line for line in question if not FORM_TAB_ROW_RE.search(line)]
+    custom_row = None
+    if rows and rows[-1] == FORM_CUSTOM_LABEL and len(rows) <= FORM_LAST_DIGIT:
+        custom_row = len(rows)
+    numbered = [f"{number}. {label}" for number, label in enumerate(rows, 1)]
+    # A row without a key cannot be offered, but it is still part of the question.
+    question += numbered[FORM_LAST_DIGIT:]
+    choices = numbered[:FORM_LAST_DIGIT]
+    if not selecting and footer["tab"] and footer["action"] == "submit":
+        # The review page that ends a form of several questions.
+        choices = [FORM_SUBMIT]
+    return OpenCodeForm(
+        tuple(question), tuple(choices), custom_row, editing, "\n".join(lines[top:]),
+    )
+
+
+def _form_rows(body, editing):
+    """The form's row labels and the index of the first, read bottom-up.
+
+    Rows sit in the footer's own column and their descriptions deeper, so a
+    numbered list inside the question or a description is not one of them.
+    Returns no rows when the first ones are off the screen.
+    """
+    found = []
+    detail = []
+    for index in range(len(body) - 1, -1, -1):
+        line = body[index]
+        if not line:
+            continue
+        if line[0].isspace():
+            detail.insert(0, line.strip())
+            continue
+        match = FORM_ROW_RE.match(line)
+        if match is None or (found and int(match.group(1)) != found[0][0] - 1):
+            break
+        # A picked row is marked after its label; the mark is not the label.
+        label = re.sub(r"\s*✓$", "", match.group(2))
+        if editing and not found:
+            # The row shows what is typed so far. It is the same row.
+            box = FORM_CHECKBOX_RE.match(label)
+            label, detail = f"{box.group(0)} {FORM_CUSTOM_LABEL}" if box else FORM_CUSTOM_LABEL, []
+        found.insert(0, (int(match.group(1)), " ".join([label, *detail])))
+        detail = []
+        if found[0][0] == 1:
+            return [label for _number, label in found], index
+    return [], len(body)
+
+
+def menu_is_cut(text):
+    """True when a Claude Code question shows its footer but not all its rows."""
+    return _question_footer(text) is not None and not numbered_menu(text)
+
+
 def detect_options(text):
     """Return selectable response labels for a blocked-agent prompt, or None.
 
@@ -366,6 +521,9 @@ def detect_options(text):
     """
     if not text:
         return None
+    form = opencode_form(text)
+    if form is not None:
+        return list(form.choices) or None
     lower = text.lower()
 
     # --- Known free-text menus (exact option strings the agent reads) ---
@@ -458,6 +616,10 @@ def question_block(text, choices):
     None when no line offers a choice (a pushed prompt, a bare question): the
     caller then has nothing narrower than the whole text.
     """
+    form = opencode_form(text)
+    if form is not None:
+        # Joined, so that a resized terminal does not ask a new question.
+        return " ".join(" ".join([*form.question, *form.choices]).split())
     # Inside a box the edge above the question ends the block, as a rule does.
     lines = [unboxed(line) for line in text.split("\n")]
     span = _question_span(lines, choices)
@@ -522,7 +684,11 @@ def display_prompt(text, choices):
     where a TUI draws what it is waiting on. A text over the limit loses its
     beginning, and says so with a leading ellipsis.
     """
-    lines = [unboxed(line).rstrip() for line in (text or "").split("\n")]
+    form = opencode_form(text)
+    if form is not None:
+        lines = list(form.question)
+    else:
+        lines = [unboxed(line).rstrip() for line in (text or "").split("\n")]
     shown = ""
     if choices and all(NUMBERED_CHOICE_RE.match(choice) for choice in choices):
         span = _question_span(lines, choices)
@@ -546,11 +712,13 @@ def _display_lines(lines):
     return textwrap.dedent("\n".join(kept)).strip()
 
 
-def respond_action(text):
+def respond_action(text, *, form=False):
     """Map a client option label to a send action.
 
     Returns ("text", payload) for pane send-text, or ("keys", [key...]) for
     pane send-keys. OpenCode uses left/right + enter; Claude uses digits.
+    `form` is an OpenCode question form: a digit there answers at once, so the
+    Enter that follows sent text would answer the next question too.
     """
     if not text:
         return "text", text
@@ -560,7 +728,9 @@ def respond_action(text):
     # Numbered menu label -> digit
     m = re.match(r"^(\d+)\.\s+", raw)
     if m:
-        return "text", m.group(1)
+        return ("keys", [m.group(1)]) if form else ("text", m.group(1))
+    if form and raw == FORM_SUBMIT:
+        return "keys", ["Enter"]
 
     # OpenCode permission dialog (default selection = first = Allow once).
     # Only exact OpenCode labels map to keys — free-text "deny"/"always" stay text.

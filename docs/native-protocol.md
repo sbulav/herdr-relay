@@ -453,12 +453,12 @@ identity.
 | `agent` | string | Required | Agent name; may be empty for an event. |
 | `project` | string | Required | Project name; may be empty for an event. |
 | `host` | string | Required | Host name or ID; event frames default to `"local"`. |
-| `prompt` | string | Required | The question to show above the answers, at most 500 characters. For a numbered menu, the [question block](#dialog-identity) above its first option row, without the rows themselves; otherwise the end of the pane content. A longer text loses its beginning and starts with `…`. Relays before 0.9.8 send the first 500 characters of the pane content. |
+| `prompt` | string | Required | The question to show above the answers, at most 500 characters. For a numbered menu, the [question block](#dialog-identity) above its first option row, without the rows themselves; for an [OpenCode question](#opencode-questions), the text above its rows; otherwise the end of the pane content. A longer text loses its beginning and starts with `…`. Relays before 0.9.8 send the first 500 characters of the pane content. |
 | `options` | array of strings | Required | Detected choices, or the default tool choices when detection fails; retained for legacy clients. |
 | `choices` | array of strings | Required | Exact detected choices bound to this dialog revision; empty when the relay cannot verify selectable choices. |
 | `dialog_id` | string | Required | Stable identity while this question and choice set remain unchanged; see [Dialog identity](#dialog-identity). |
 | `revision` | integer | Required | Monotonically increasing dialog revision for this pane. |
-| `raw_input_allowed` | boolean | Required | Whether `respond_dialog` also takes text that is not one of `choices`. `true` only for a Claude Code question offering a `N. Type something.` row with its `Enter to select` footer line on screen; see [Free-text answers](#free-text-answers). A question first seen without its footer is re-sent with `true` once the footer is drawn; the flag is never withdrawn from a standing dialog. Otherwise `false`, and clients must use a listed choice. |
+| `raw_input_allowed` | boolean | Required | Whether `respond_dialog` also takes text that is not one of `choices`. `true` only for a Claude Code question offering a `N. Type something.` row with its `Enter to select` footer line on screen, and for an [OpenCode question](#opencode-questions) offering a `N. Type your own answer` row; see [Free-text answers](#free-text-answers). A question first seen without its footer is re-sent with `true` once the footer is drawn; the flag is never withdrawn from a standing dialog. Otherwise `false`, and clients must use a listed choice. |
 | `workspace_id` | string | Optional | Workspace identifier reported by Herdr for this pane. |
 | `workspace_name` | string | Optional | Workspace label reported by Herdr. |
 | `tab_id` | string | Optional | Tab identifier reported by Herdr for this pane. |
@@ -498,6 +498,23 @@ A Claude Code question that takes free text sets `raw_input_allowed`
   "raw_input_allowed": true
 }
 ```
+
+#### OpenCode questions
+
+OpenCode draws a question as a block with a heavy `┃` border that ends in a key
+hint line. The relay reads that block alone: a sidebar beside it, the title and
+the row of tabs are neither question nor choices. `choices` are its numbered
+rows, each joined with its description. A page of several questions is one
+dialog per question; the review page that ends it offers `Submit answers`.
+
+- A row is answered by sending its digit, without an Enter: the digit already
+  answers, and an Enter would answer the question that follows.
+- A question that takes several answers keeps the `[ ]` / `[✓]` of its rows in
+  `choices` and takes no free text. Answering with a row toggles it.
+- A page without rows (a text field, a link to open) has empty `choices`.
+
+How many lines a client asks `read_pane` for does not change the dialog: the
+relay reads the question separately, always the same way.
 
 #### Numbered menus
 
@@ -1130,13 +1147,13 @@ consume the dialog and returns `HERDR_FAILED`.
 #### Free-text answers
 
 When the dialog's `raw_input_allowed` is `true`, a `text` that is not one of
-`choices` is typed into the question's `N. Type something.` field. It must be
+`choices` is typed into the question's `N. Type something.` field, or OpenCode's
+`N. Type your own answer`. It must be
 one line of printable characters — no newline and no control or escape
 character — or it is refused with `RESPONSE_NOT_ALLOWED`, the same as any text
 on a dialog whose flag is `false`.
 
-The `N. Type something.` row is also one of `choices`, and answering with it
-is an ordinary listed choice: it opens the field empty and consumes the
+That row is also one of `choices`, and answering with it is an ordinary listed choice: it opens the field empty and consumes the
 dialog. A client should render that row as the entry point for a free-text
 answer rather than as a button that submits.
 
@@ -1148,9 +1165,10 @@ field has focus is preceded by an `Up` that moves off the field. Delivery
 stops at the first failed step with `HERDR_FAILED` and the dialog stays
 answerable; a retry does not press the digit again once it went through.
 
-The typed text replaces the row's label on screen, so a question left
-half-answered from the terminal redraws as a new dialog without the free-text
-row and with `raw_input_allowed` `false`.
+In Claude Code the typed text replaces the row's label on screen, so a question
+left half-answered from the terminal redraws as a new dialog without the
+free-text row and with `raw_input_allowed` `false`. An OpenCode question keeps
+its dialog while text is typed into it.
 
 ```json
 {

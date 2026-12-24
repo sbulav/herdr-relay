@@ -733,6 +733,45 @@ def _read_pane_source(value, default=DEFAULT_READ_PANE_SOURCE):
     return value
 
 
+def _read_pane_raw(pane_id, remote, count, source, host_id):
+    kwargs = {"remote": remote}
+    if host_id is not None:
+        kwargs.update({"host_id": host_id, "command": command_for_host(host_id)})
+    return run_herdr(
+        "pane", "read", pane_id, "--lines", str(count), "--source", source,
+        **kwargs,
+    )
+
+
+# More rows than a terminal has, so a `visible` read returns the whole screen.
+WHOLE_SCREEN_LINES = 200
+
+
+def read_dialog(pane_id, remote=None, host_id=None):
+    """Read what a blocked pane is asking, the same way for every caller.
+
+    The question decides a dialog's identity, so it must not depend on how much
+    output a client asked to see. The end of the screen holds it, except for a
+    question menu taller than that, which is read again from the whole screen.
+    An OpenCode form is returned alone and with its blank lines, which are what
+    separates it from a bordered message above.
+    """
+    content = read_pane(
+        pane_id, remote=remote, source=DEFAULT_READ_PANE_SOURCE, host_id=host_id,
+    )
+    if panes.opencode_form(content) is not None:
+        form = panes.opencode_form(_read_pane_raw(
+            pane_id, remote, WHOLE_SCREEN_LINES, DEFAULT_READ_PANE_SOURCE, host_id,
+        ))
+        return form.source if form is not None else content
+    if panes.menu_is_cut(content):
+        return read_pane(
+            pane_id, remote=remote, lines=WHOLE_SCREEN_LINES,
+            source=DEFAULT_READ_PANE_SOURCE, host_id=host_id,
+        ) or content
+    return content
+
+
 def read_pane(pane_id, remote=None, lines=30, source=DEFAULT_READ_PANE_SOURCE, host_id=None):
     """Read and normalize pane output without changing the operator's screen.
 
@@ -743,13 +782,7 @@ def read_pane(pane_id, remote=None, lines=30, source=DEFAULT_READ_PANE_SOURCE, h
     """
     source = _read_pane_source(source)
     count = _read_pane_lines(lines)
-    kwargs = {"remote": remote}
-    if host_id is not None:
-        kwargs.update({"host_id": host_id, "command": command_for_host(host_id)})
-    raw = run_herdr(
-        "pane", "read", pane_id, "--lines", str(count), "--source", source,
-        **kwargs,
-    )
+    raw = _read_pane_raw(pane_id, remote, count, source, host_id)
     meaningful_lines = [
         line for line in raw.splitlines()
         if line.strip() and not panes.CHROME_RE.search(line)

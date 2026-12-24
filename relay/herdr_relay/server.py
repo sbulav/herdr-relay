@@ -349,12 +349,12 @@ async def handle_client(ws):
                         remote = state.get(state.pane_remote_map, pane_key)
                         log.info("Dialog response from %s (%s): pane=%s text=%r", ip, device, pane_id, text)
                         audit("respond_dialog", ip, device, pane_id, f"text={text!r}")
-                        kind, payload = panes.respond_action(text)
+                        kind, payload = panes.respond_action(text, form=dialog["form"])
                         try:
                             success = True
-                            if dialog["text_field_focused"] and kind == "text" and payload.isdigit():
+                            if dialog["text_field_focused"] and "".join(payload).isdigit():
                                 # A digit would be typed into the focused
-                                # "Type something." field; Up leaves it (#72).
+                                # free text field; Up leaves it (#72).
                                 success, _output = await asyncio.to_thread(
                                     herdr.run_herdr_checked,
                                     "pane", "send-keys", pane_id, "Up",
@@ -424,7 +424,9 @@ async def handle_client(ws):
                 remote = state.get(state.pane_remote_map, pane_key)
                 log.info("Response from %s (%s): pane=%s text=%r", ip, device, pane_id, text)
                 audit("respond", ip, device, pane_id, f"text={text!r}")
-                kind, payload = panes.respond_action(text)
+                kind, payload = panes.respond_action(
+                    text, form=dialog is not None and dialog["form"],
+                )
                 try:
                     if kind == "keys":
                         success, _output = await asyncio.to_thread(
@@ -523,7 +525,14 @@ async def handle_client(ws):
                     # `choices` must remain the exact detector result. The
                     # legacy `options` field can still display TOOL_OPTIONS when
                     # detection fails, but that fallback is not actionable.
-                    options = panes.detect_options(content)
+                    # Read apart from `content`: how much output the client
+                    # asked for must not decide which question this is.
+                    question = await asyncio.to_thread(
+                        herdr.read_dialog, pane_id,
+                        remote=state.get(state.pane_remote_map, pane_key), host_id=pane_key[0],
+                    )
+                    current = state.get(state.pane_dialogs, pane_key)
+                    options = panes.detect_options(question)
                     _cwd, agent, _remote, _ambiguous = state.get(state.pane_cwd_map, pane_key, (
                         "", "", state.get(state.pane_remote_map, pane_key), False
                     ))
@@ -533,7 +542,7 @@ async def handle_client(ws):
                     observation = current.get("observation") if current else state.get(state.pane_revisions, pane_key)
                     dialog = dialogs.ensure(
                         pane_id,
-                        content,
+                        question,
                         options,
                         agent=agent,
                         project=project,
@@ -710,7 +719,7 @@ def require_auth_token():
 
 
 async def _free_text_answer(request_id, pane_key, dialog, text):
-    """Type `text` into a Claude Code question's "Type something." field (#72).
+    """Type `text` into the free text field of a question (#72).
 
     The row's digit focuses the field, the text fills it, and Enter submits
     it. A digit pressed while the field already has focus is typed into it,
