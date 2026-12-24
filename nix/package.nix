@@ -10,7 +10,7 @@
   withWebPush ? false,
 }:
 let
-  version = "0.9.7";
+  version = "0.9.8";
 
   pythonEnv = python3.withPackages (
     ps:
