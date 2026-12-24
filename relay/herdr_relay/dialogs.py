@@ -48,7 +48,6 @@ def ensure(
     the same, however the rest of the screen is redrawn.  Counters survive pane cleanup so a pane ID reused by a later agent
     cannot accidentally receive an old dialog ID.
     """
-    display_prompt = (prompt or "")[:500]
     # An undetected prompt has no relay-verified answer.  The legacy wire can
     # still display its historical fallback, but typed responses must not turn
     # that fallback into a claimed capability.
@@ -114,7 +113,7 @@ def ensure(
         "dialog_id": f"dlg-{digest}",
         "revision": revision,
         "pane_id": pane_id,
-        "prompt": display_prompt,
+        "prompt": panes.display_prompt(prompt, normalized_choices),
         "prompt_key": prompt_key,
         "observation": observation,
         "choices": normalized_choices,

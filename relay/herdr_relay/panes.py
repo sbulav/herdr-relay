@@ -5,6 +5,7 @@
 the reason a client cannot send arbitrary text or keys to a pane.
 """
 import re
+import textwrap
 
 # Kiro CLI free-text permission menus
 TOOL_OPTIONS = ["yes, single permission", "trust, always allow", "no (tab to edit)"]
@@ -457,9 +458,33 @@ def question_block(text, choices):
     None when no line offers a choice (a pushed prompt, a bare question): the
     caller then has nothing narrower than the whole text.
     """
-    labels = [choice.lower() for choice in choices or () if len(choice) >= 2]
     # Inside a box the edge above the question ends the block, as a rule does.
     lines = [unboxed(line) for line in text.split("\n")]
+    span = _question_span(lines, choices)
+    if span is None:
+        return None
+    start, _, anchor = span
+    return "\n".join(
+        _block_line(line) for line in lines[start:anchor + 1] if not _is_noise(line)
+    )
+
+
+def _is_noise(line):
+    """True for a blank, chrome or rotating-tip line inside a question block."""
+    cleaned = _block_line(line)
+    return (
+        not cleaned
+        or CHROME_RE.search(cleaned) is not None
+        or cleaned.lower().startswith("tip:")
+    )
+
+
+def _question_span(lines, choices):
+    """(first line, first menu row, last menu row) of the question, or None.
+
+    See question_block for where it ends.
+    """
+    labels = [choice.lower() for choice in choices or () if len(choice) >= 2]
     anchor = next((
         index for index in range(len(lines) - 1, -1, -1)
         if _offers(lines[index], labels)
@@ -480,13 +505,45 @@ def question_block(text, choices):
         if not above and start > 1 and not lines[start - 2].strip():
             break
         start -= 1
+    return start, top, anchor
+
+
+# Longest `prompt` a `blocked` frame carries, in characters.
+DISPLAY_PROMPT_CHARS = 500
+NUMBERED_CHOICE_RE = re.compile(r"^\d{1,2}\. ")
+
+
+def display_prompt(text, choices):
+    """What a client shows above the answers: the question, without its menu.
+
+    The menu rows are left out because a client draws `choices` itself. Only a
+    numbered menu says for certain where the question ends (a bare "no" also
+    starts ordinary prose), so any other prompt shows the end of the screen,
+    where a TUI draws what it is waiting on. A text over the limit loses its
+    beginning, and says so with a leading ellipsis.
+    """
+    lines = [unboxed(line).rstrip() for line in (text or "").split("\n")]
+    shown = ""
+    if choices and all(NUMBERED_CHOICE_RE.match(choice) for choice in choices):
+        span = _question_span(lines, choices)
+        if span is not None:
+            shown = _display_lines(lines[span[0]:span[1]])
+    shown = shown or _display_lines(lines) or (text or "").strip()
+    if len(shown) > DISPLAY_PROMPT_CHARS:
+        shown = "…" + shown[-(DISPLAY_PROMPT_CHARS - 1):].lstrip()
+    return shown
+
+
+def _display_lines(lines):
+    """`lines` without noise, common indentation, or repeated blank lines."""
     kept = []
-    for line in lines[start:anchor + 1]:
-        cleaned = _block_line(line)
-        if not cleaned or CHROME_RE.search(cleaned) or cleaned.lower().startswith("tip:"):
-            continue
-        kept.append(cleaned)
-    return "\n".join(kept)
+    for line in lines:
+        if not line.strip():
+            if kept and kept[-1]:
+                kept.append("")
+        elif not _is_noise(line):
+            kept.append(line)
+    return textwrap.dedent("\n".join(kept)).strip()
 
 
 def respond_action(text):

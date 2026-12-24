@@ -453,7 +453,7 @@ identity.
 | `agent` | string | Required | Agent name; may be empty for an event. |
 | `project` | string | Required | Project name; may be empty for an event. |
 | `host` | string | Required | Host name or ID; event frames default to `"local"`. |
-| `prompt` | string | Required | Recent pane content, truncated to 500 characters. |
+| `prompt` | string | Required | The question to show above the answers, at most 500 characters. For a numbered menu, the [question block](#dialog-identity) above its first option row, without the rows themselves; otherwise the end of the pane content. A longer text loses its beginning and starts with `…`. Relays before 0.9.8 send the first 500 characters of the pane content. |
 | `options` | array of strings | Required | Detected choices, or the default tool choices when detection fails; retained for legacy clients. |
 | `choices` | array of strings | Required | Exact detected choices bound to this dialog revision; empty when the relay cannot verify selectable choices. |
 | `dialog_id` | string | Required | Stable identity while this question and choice set remain unchanged; see [Dialog identity](#dialog-identity). |
@@ -472,7 +472,7 @@ identity.
   "agent": "claude",
   "project": "herdr-remote",
   "host": "buildbox",
-  "prompt": "Do you want to proceed?\n1. Yes\n2. No",
+  "prompt": "Do you want to proceed?",
   "options": ["1. Yes", "2. No"],
   "choices": ["1. Yes", "2. No"],
   "dialog_id": "dlg-d131846055fd02eba10d9bd",
@@ -544,7 +544,7 @@ and none of that makes a new dialog. Identity is the host, the pane, the
 So a changed question, command, or option set is a new `dialog_id` and the next
 `revision`; a redraw of the same one is not, and a `respond_dialog` built from
 an earlier capture of it is still accepted. The `prompt` field is display text:
-it keeps the capture the dialog was first seen with, so a redraw leaves every
+it keeps the text the dialog was first seen with, so a redraw leaves every
 field of the frame unchanged and the poll loop does not re-send it.
 
 Blocked and `pane_content` frames carry the same known `workspace_id`,
