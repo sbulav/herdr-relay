@@ -1,0 +1,31 @@
+{
+  "agent": "claude",
+  "checked": [
+    "2. [ ] Lint style only"
+  ],
+  "choices": [
+    "1. [ ] Unit fast",
+    "2. [ ] Lint style only",
+    "3. [ ] Fixtures goldens"
+  ],
+  "dialog_id": "dlg-dc692423ff93e867ccf434e9",
+  "host": "buildbox",
+  "host_id": "buildbox",
+  "multi_select": true,
+  "options": [
+    "1. [ ] Unit fast",
+    "2. [\u2713] Lint style only",
+    "3. [ ] Fixtures goldens",
+    "Submit answers"
+  ],
+  "pane_id": "pane-7",
+  "project": "herdr-remote",
+  "prompt": "Which checks should run?",
+  "raw_input_allowed": true,
+  "revision": 1,
+  "tab_id": "tab-4",
+  "tab_name": "API",
+  "type": "blocked",
+  "workspace_id": "workspace-2",
+  "workspace_name": "Relay"
+}

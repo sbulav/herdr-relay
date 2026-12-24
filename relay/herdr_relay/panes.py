@@ -7,7 +7,7 @@ the reason a client cannot send arbitrary text or keys to a pane.
 import re
 import textwrap
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Kiro CLI free-text permission menus
 TOOL_OPTIONS = ["yes, single permission", "trust, always allow", "no (tab to edit)"]
@@ -55,7 +55,19 @@ BOX_ROW_RE = re.compile(r"^\s*│([^│]*?)(?:│\s*)?$")
 MENU_RULE_RE = re.compile(r"^[\u2500-\u257f\u2014\u2013\-=_]{3,}$")
 # The row Claude Code appends to every AskUserQuestion menu. Choosing it turns
 # the row into an inline text field; the menu itself stays on screen.
-FREE_TEXT_ROW_RE = re.compile(r"^(\d{1,2})\. type something\.?$", re.IGNORECASE)
+FREE_TEXT_ROW_RE = re.compile(r"^(\d{1,2})\. type something(?: else)?\.?$", re.IGNORECASE)
+# The footer of a Claude Code 2.1.3xx question. A narrow terminal drops hints
+# from the front; what the current row takes and the way out always stay.
+CLAUDE_FOOTER_RE = re.compile(
+    r"^(?:[^·]+ · )*(?:space to toggle|enter to (?:select|confirm|submit)) · (?:[^·]+ · )*esc to cancel$"
+)
+# The line above such a question: "Ask · Name", or "Ask  Name   Name ✔   Submit".
+CLAUDE_HEADER_RE = re.compile(r"^\s*Ask(?: · \S.*| {2,}\S.* {2,}Submit)\s*$")
+# The unnumbered row that ends a question of several answers.
+CLAUDE_BUTTON_RE = re.compile(r"^\s*(❯)?\s*(?:Submit|Next)\s*$")
+CLAUDE_CHECKBOX_CURSOR_RE = re.compile(r"^\s*❯\s*(\d{1,2})\.\s+\[")
+# A row of a question that takes several answers, without its number.
+CHECKBOX_LABEL_RE = re.compile(r"^\[([ ✓✔])\]\s*(.*)$")
 # Bullet-style free-text options: "> yes, single permission" or "• Allow once".
 # Not one drawn far to the right: that is a sidebar (OpenCode lists its MCP
 # servers there), and it stays on screen whatever the agent is waiting on.
@@ -223,7 +235,11 @@ def numbered_menu(text):
     current = []
     number_col = None
     selectable = False
-    for raw in text.splitlines():
+    lines = text.splitlines()
+    button = _button_row(lines)
+    for index, raw in enumerate(lines):
+        if index == button:
+            continue
         line = unboxed(raw)
         match = NUMBERED_OPTION_RE.match(line)
         if match and current and number_col is not None and len(match.group(1)) > number_col:
@@ -249,7 +265,7 @@ def numbered_menu(text):
             continue
         if current and MENU_RULE_RE.match(stripped):
             continue
-        if _is_question_footer(stripped):
+        if is_question_footer(stripped):
             current = []
             number_col = None
             continue
@@ -270,8 +286,44 @@ def _numbered_options(text):
     return options or None
 
 
-def _is_question_footer(line):
-    return line.strip().lower().startswith("enter to select")
+def is_question_footer(line):
+    stripped = line.strip()
+    return (
+        stripped.lower().startswith("enter to select")
+        or CLAUDE_FOOTER_RE.match(stripped) is not None
+    )
+
+
+def _button_row(lines):
+    """The index of a Claude Code question's `Submit` / `Next` row, or None.
+
+    Only directly above the footer: the same word under an answer describes it.
+    """
+    drawn = [index for index, line in enumerate(lines) if line.strip()]
+    for above, below in zip(reversed(drawn[:-1]), reversed(drawn[1:])):
+        if CLAUDE_FOOTER_RE.match(lines[below].strip()):
+            return above if CLAUDE_BUTTON_RE.match(lines[above]) else None
+    return None
+
+
+def claude_question(text):
+    """A Claude Code question from under its header to its footer, or None.
+
+    The transcript above it is drawn with no more than a rule in between, and
+    the header gains a mark per answered question, so neither belongs to what
+    is being asked.
+    """
+    lines = (text or "").splitlines()
+    end = next((
+        index for index in range(len(lines) - 1, -1, -1)
+        if CLAUDE_FOOTER_RE.match(lines[index].strip())
+    ), None)
+    if end is None:
+        return None
+    start = next((
+        index for index in range(end - 1, -1, -1) if CLAUDE_HEADER_RE.match(lines[index])
+    ), None)
+    return None if start is None else "\n".join(lines[start + 1:end + 1])
 
 
 def _question_footer(text):
@@ -282,7 +334,7 @@ def _question_footer(text):
     """
     return next((
         line.strip().lower() for line in reversed((text or "").splitlines())
-        if _is_question_footer(line)
+        if is_question_footer(line)
     ), None)
 
 
@@ -292,9 +344,9 @@ def free_text_row(text, choices):
     Claude Code calls it "Type something.", OpenCode "Type your own answer".
 
     Claude Code offers the field only on the question menu itself: the row must be
-    one of the detected `choices` and the menu's own "Enter to select" footer
-    must be on screen. Once text is typed into the field the row shows that
-    text instead, so a half-typed answer is not offered as free text again.
+    one of the detected `choices` and the menu's own footer must be on screen. Once
+    text is typed into the field the row shows that text instead, so a half-typed
+    answer is not offered as free text again.
     """
     form = opencode_form(text)
     if form is not None:
@@ -320,7 +372,7 @@ def text_field_focused(text):
     if form is not None:
         return form.editing
     footer = _question_footer(text)
-    return footer is not None and "ctrl+g to edit in" in footer
+    return footer is not None and ("ctrl+g to edit in" in footer or "enter to submit" in footer)
 
 
 def _bullet_options(text):
@@ -380,6 +432,7 @@ FORM_FOOTER_RE = re.compile(
 )
 FORM_ROW_RE = re.compile(r"^(\d{1,2})\.\s+(.*)$")
 FORM_CHECKBOX_RE = re.compile(r"^\[[ ✓]\]")
+FORM_TAB_GAP_RE = re.compile(r" {2,}")
 FORM_TAB_ROW_RE = re.compile(r"\S {2,}Submit$")
 FORM_TITLE_RE = re.compile(r"^Questions?$")
 FORM_CUSTOM_LABEL = "Type your own answer"
@@ -399,6 +452,8 @@ class OpenCodeForm:
     custom_row: int | None  # the row that takes typed text
     editing: bool  # the custom answer is being typed
     source: str  # the screen lines the form was read from
+    draft: str  # what has been typed into the row being edited
+    questions: int  # how many questions the form asks, 0 when it does not say
 
 
 def _columns(text):
@@ -455,11 +510,15 @@ def opencode_form(text):
 
     editing = footer["esc"] == "close"
     selecting = editing or (footer["arrows"] or "").startswith("↑↓ select")
-    rows, first = _form_rows(body, editing) if selecting else ([], len(body))
+    rows, first, draft = _form_rows(body, editing) if selecting else ([], len(body), "")
     question = body[:first]
     if question and FORM_TITLE_RE.match(next((line for line in question if line), "")):
         question = question[next(i for i, line in enumerate(question) if line) + 1:]
+    questions = 0
     if footer["tab"]:
+        tabs = next((line for line in question if FORM_TAB_ROW_RE.search(line)), None)
+        # The last tab is the review page.
+        questions = len(FORM_TAB_GAP_RE.split(tabs.strip())) - 1 if tabs else 0
         question = [line for line in question if not FORM_TAB_ROW_RE.search(line)]
     custom_row = None
     if rows and rows[-1] == FORM_CUSTOM_LABEL and len(rows) <= FORM_LAST_DIGIT:
@@ -473,6 +532,7 @@ def opencode_form(text):
         choices = [FORM_SUBMIT]
     return OpenCodeForm(
         tuple(question), tuple(choices), custom_row, editing, "\n".join(lines[top:]),
+        draft, questions,
     )
 
 
@@ -481,8 +541,10 @@ def _form_rows(body, editing):
 
     Rows sit in the footer's own column and their descriptions deeper, so a
     numbered list inside the question or a description is not one of them.
-    Returns no rows when the first ones are off the screen.
+    Returns no rows when the first ones are off the screen. The third value is
+    the text typed so far into the row being edited.
     """
+    draft = ""
     found = []
     detail = []
     for index in range(len(body) - 1, -1, -1):
@@ -500,17 +562,138 @@ def _form_rows(body, editing):
         if editing and not found:
             # The row shows what is typed so far. It is the same row.
             box = FORM_CHECKBOX_RE.match(label)
+            draft = " ".join([label[box.end():] if box else label, *detail]).strip()
+            if draft == FORM_CUSTOM_LABEL:
+                draft = ""
             label, detail = f"{box.group(0)} {FORM_CUSTOM_LABEL}" if box else FORM_CUSTOM_LABEL, []
         found.insert(0, (int(match.group(1)), " ".join([label, *detail])))
         detail = []
         if found[0][0] == 1:
-            return [label for _number, label in found], index
-    return [], len(body)
+            return [label for _number, label in found], index, draft
+    return [], len(body), ""
+
+
+@dataclass(frozen=True)
+class Checklist:
+    """A question that takes several answers, as it stands on the screen.
+
+    The marks, the cursor and the text typed into the last row change while
+    one question stands, so they are kept apart from what it asks.
+    """
+    question: str
+    rows: tuple  # labels without number or box; row N is rows[N - 1]
+    ticked: frozenset  # row numbers
+    text_row: int | None  # the row that takes typed text
+    typed: str  # what that row holds
+    editing: bool  # that row's field has focus: a digit is typed into it
+    on_button: bool  # Claude Code: the cursor is on `Submit` / `Next`
+    cursor: int | None  # Claude Code: the row the cursor is on
+    form: bool  # drawn by OpenCode
+    questions: int  # OpenCode: how many questions the form asks, 0 if unknown
+
+    def _numbered(self):
+        for number, label in enumerate(self.rows, 1):
+            if number != self.text_row:
+                yield number, label
+            elif self.typed:
+                yield number, self.typed
+
+    @property
+    def choices(self):
+        """The rows a client can tick, by number, with an empty box."""
+        return {number: f"{number}. [ ] {label}" for number, label in self._numbered()}
+
+    @property
+    def options(self):
+        """The same rows as drawn, and the way to submit them."""
+        return [
+            f"{number}. [{'✓' if number in self.ticked else ' '}] {label}"
+            for number, label in self._numbered()
+        ] + [FORM_SUBMIT]
+
+    @property
+    def key(self):
+        """What is asked: the part that no toggle, cursor or typing changes."""
+        return [self.question, [
+            label for number, label in enumerate(self.rows, 1) if number != self.text_row
+        ]]
+
+    def asks_the_same(self, other):
+        """True when `other` is this question later on.
+
+        OpenCode does not tell a typed answer from an offered one, so a row
+        that takes text on either side is not compared.
+        """
+        text_rows = (self.text_row, other.text_row) if other is not None else ()
+        return (
+            other is not None
+            and other.question == self.question
+            and len(other.rows) == len(self.rows)
+            and all(
+                other.rows[index] == label
+                for index, label in enumerate(self.rows) if index + 1 not in text_rows
+            )
+        )
+
+    def seen_after(self, earlier):
+        """This checklist, with its text row known from an earlier look.
+
+        Once text stands in OpenCode's row, nothing on the screen tells it from
+        an offered answer any more.
+        """
+        if self.text_row is not None or earlier.text_row is None:
+            return self
+        return replace(self, text_row=earlier.text_row, typed=self.rows[earlier.text_row - 1])
+
+
+def checklist(text):
+    """The question of several answers that a blocked pane asks, or None.
+
+    Only the two menus whose keys are known are read this way. Any other
+    `[ ]` rows stay plain choices.
+    """
+    form = opencode_form(text)
+    if form is not None:
+        labels = [NUMBERED_CHOICE_RE.sub("", choice) for choice in form.choices]
+    elif _button_row((text or "").splitlines()) is not None:
+        labels = [label for _number, label in numbered_menu(text)]
+    else:
+        return None
+    boxes = [CHECKBOX_LABEL_RE.match(label) for label in labels]
+    if not boxes or not all(boxes):
+        return None
+    rows = tuple(box.group(2) for box in boxes)
+    ticked = frozenset(number for number, box in enumerate(boxes, 1) if box.group(1) != " ")
+    question = " ".join(
+        display_prompt(text, detect_options(text)).replace("[✓]", "[ ]").split()
+    )
+    if form is not None:
+        own = rows[-1] == FORM_CUSTOM_LABEL
+        return Checklist(
+            question, rows, ticked, len(rows) if own else None, form.draft,
+            form.editing, False, None, True, form.questions,
+        )
+    # Claude Code always ends the answers with the row for typed text.
+    last = len(rows)
+    typed = "" if FREE_TEXT_ROW_RE.match(f"{last}. {rows[-1]}") else rows[-1]
+    lines = text.splitlines()
+    on_button = CLAUDE_BUTTON_RE.match(lines[_button_row(lines)]).group(1) is not None
+    cursor = None if on_button else next((
+        int(match.group(1)) for match in map(CLAUDE_CHECKBOX_CURSOR_RE.match, reversed(lines)) if match
+    ), None)
+    return Checklist(
+        question, rows, ticked, last, typed, cursor == last, on_button, cursor, False, 0,
+    )
 
 
 def menu_is_cut(text):
-    """True when a Claude Code question shows its footer but not all its rows."""
-    return _question_footer(text) is not None and not numbered_menu(text)
+    """True when a Claude Code question shows its footer but not all of itself."""
+    footer = _question_footer(text)
+    if footer is None:
+        return False
+    return not numbered_menu(text) or (
+        CLAUDE_FOOTER_RE.match(footer) is not None and claude_question(text) is None
+    )
 
 
 def detect_options(text):

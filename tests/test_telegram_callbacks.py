@@ -12,6 +12,22 @@ class _TelegramObject:
         self.kwargs = kwargs
 
 
+class _Bot:
+    def __init__(self, editable=True):
+        self.editable = editable
+        self.sent = []
+        self.edited = []
+
+    async def send_message(self, **kwargs):
+        self.sent.append(kwargs)
+        return types.SimpleNamespace(message_id=100 + len(self.sent))
+
+    async def edit_message_reply_markup(self, **kwargs):
+        if not self.editable:
+            raise RuntimeError("message can't be edited")
+        self.edited.append(kwargs)
+
+
 class TelegramCallbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -51,6 +67,8 @@ class TelegramCallbackTests(unittest.TestCase):
 
     def setUp(self):
         self.module.callback_targets.clear()
+        self.module.dialog_messages.clear()
+        self.module.pending.clear()
         self.module.agents = []
 
     def test_callback_tokens_fit_telegram_limit_with_max_length_ids(self):
@@ -72,6 +90,35 @@ class TelegramCallbackTests(unittest.TestCase):
             {"pane_id": "same", "response": "yes", "host_id": "alpha"},
             self.module.decode_callback('{"pane_id":"same","response":"yes"}'),
         )
+
+    def _notify(self, bot, options, dialog):
+        chat_id, self.module.CHAT_ID = self.module.CHAT_ID, "1"
+        try:
+            asyncio.run(self.module.notify_blocked(
+                types.SimpleNamespace(bot=bot), "h", "p", "claude", "proj",
+                "Which checks?", options, dialog=dialog,
+            ))
+        finally:
+            self.module.CHAT_ID = chat_id
+
+    def test_changed_marks_update_the_buttons_of_the_message_already_sent(self):
+        bot = _Bot()
+        self._notify(bot, ["1. [ ] Unit", "Submit answers"], ("dlg-1", 1))
+        self._notify(bot, ["1. [x] Unit", "Submit answers"], ("dlg-1", 1))
+        self.assertEqual(len(bot.sent), 1)
+        self.assertEqual([edit["message_id"] for edit in bot.edited], [101])
+        labels = [row[0].args[0] for row in bot.edited[0]["reply_markup"].args[0]]
+        self.assertIn("[x] Unit", labels)
+
+        self._notify(bot, ["1. Yes"], ("dlg-2", 1))
+        self.assertEqual(len(bot.sent), 2)
+
+    def test_a_message_that_cannot_be_updated_is_sent_again(self):
+        bot = _Bot(editable=False)
+        self._notify(bot, ["1. [ ] Unit"], ("dlg-1", 1))
+        self._notify(bot, ["1. [x] Unit"], ("dlg-1", 1))
+        self.assertEqual(len(bot.sent), 2)
+        self.assertEqual(self.module.pending[102], ("h", "p"))
 
     def test_invalid_callback_is_answered_once(self):
         class Query:

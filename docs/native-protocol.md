@@ -459,6 +459,8 @@ identity.
 | `dialog_id` | string | Required | Stable identity while this question and choice set remain unchanged; see [Dialog identity](#dialog-identity). |
 | `revision` | integer | Required | Monotonically increasing dialog revision for this pane. |
 | `raw_input_allowed` | boolean | Required | Whether `respond_dialog` also takes text that is not one of `choices`. `true` only for a Claude Code question offering a `N. Type something.` row with its `Enter to select` footer line on screen, and for an [OpenCode question](#opencode-questions) offering a `N. Type your own answer` row; see [Free-text answers](#free-text-answers). A question first seen without its footer is re-sent with `true` once the footer is drawn; the flag is never withdrawn from a standing dialog. Otherwise `false`, and clients must use a listed choice. |
+| `multi_select` | boolean | Optional | `true` when the question takes several answers; see [Questions with several answers](#questions-with-several-answers). Absent otherwise, and from relays before 0.9.10. |
+| `checked` | array of strings | With `multi_select` | The `choices` that are ticked on the pane now, in their order. Changes without a new `dialog_id` or `revision`. |
 | `workspace_id` | string | Optional | Workspace identifier reported by Herdr for this pane. |
 | `workspace_name` | string | Optional | Workspace label reported by Herdr. |
 | `tab_id` | string | Optional | Tab identifier reported by Herdr for this pane. |
@@ -509,12 +511,51 @@ dialog per question; the review page that ends it offers `Submit answers`.
 
 - A row is answered by sending its digit, without an Enter: the digit already
   answers, and an Enter would answer the question that follows.
-- A question that takes several answers keeps the `[ ]` / `[✓]` of its rows in
-  `choices` and takes no free text. Answering with a row toggles it.
+- A question that takes several answers is answered as a whole; see
+  [Questions with several answers](#questions-with-several-answers).
 - A page without rows (a text field, a link to open) has empty `choices`.
 
 How many lines a client asks `read_pane` for does not change the dialog: the
 relay reads the question separately, always the same way.
+
+#### Questions with several answers
+
+A question whose rows are checkboxes, asked by Claude Code or OpenCode, carries
+`multi_select` and `checked` (`contract/native/blocked_multi_select.json`):
+
+```json
+{
+  "type": "blocked",
+  "pane_id": "pane-7",
+  "host_id": "buildbox",
+  "prompt": "Which checks should run?",
+  "options": ["1. [ ] Unit fast", "2. [✓] Lint style only", "3. [ ] Fixtures goldens", "Submit answers"],
+  "choices": ["1. [ ] Unit fast", "2. [ ] Lint style only", "3. [ ] Fixtures goldens"],
+  "multi_select": true,
+  "checked": ["2. [ ] Lint style only"],
+  "dialog_id": "dlg-dc692423ff93e867ccf434e9",
+  "revision": 1,
+  "raw_input_allowed": true
+}
+```
+
+- `choices` are the rows, always with an empty box, so a row keeps its name
+  whether it is ticked or not. A client draws its own checkbox and leaves the
+  `N. [ ]` out of the label.
+- `checked` says which of them the pane shows ticked. Somebody at the keyboard
+  can change it; the relay then broadcasts the frame again with the same
+  `dialog_id` and `revision`. That is no new question, and a client must not
+  announce it as one.
+- The row that takes a typed answer is not in `choices` while it is empty;
+  `raw_input_allowed` stands for it. Once it holds text it is a row like the
+  others, and `raw_input_allowed` is `false`.
+- [`respond_dialog`](#respond_dialog) takes every answer at once, in its
+  `choices`. Several questions on one page are one dialog each, in turn; the
+  page that reviews them is a dialog of its own, except for a single OpenCode
+  question, whose review the relay confirms itself.
+- `options` serve the legacy `respond`: a row with its current mark, which is
+  toggled, and `Submit answers`, which submits what is ticked. Toggling keeps
+  the dialog open and re-sends the frame. Any other text is ignored.
 
 #### Numbered menus
 
@@ -541,7 +582,9 @@ more rows on screen:
 `dialog_id` and `revision` identify the question a pane is asking, not the
 screen it is drawn on. A TUI keeps redrawing while it waits — a spinner frame,
 an elapsed timer, a banner, a rotating tip, the cursor moving between options —
-and none of that makes a new dialog. Identity is the host, the pane, the
+and none of that makes a new dialog. Nor do the checkboxes of a [question with
+several answers](#questions-with-several-answers), or the text typed into one
+of its rows. Identity is the host, the pane, the
 **question block** and `choices`:
 
 - The block ends at the last line that offers one of `choices`, and reaches up
@@ -1134,7 +1177,8 @@ does not provide correlation or stale-dialog protection.
 | `host_id` | string | Required for new clients | Configured host identity. Omit only for an unambiguous legacy pane ID. |
 | `dialog_id` | string | Required | Must match the currently active blocked dialog. |
 | `revision` | integer | Optional | When supplied, must match the dialog revision. |
-| `text` | string | Required | One of the choices in the current dialog revision, or free text when the dialog's `raw_input_allowed` is `true`. At most `server_info.max_prompt_chars` characters. |
+| `text` | string | Required, except with `choices` | One of the choices in the current dialog revision, or free text when the dialog's `raw_input_allowed` is `true`. At most `server_info.max_prompt_chars` characters. |
+| `choices` | array of strings | Required for `multi_select` | Every row that is to end up ticked; see [Several answers](#several-answers). Ignored for any other dialog. |
 
 The relay accepts a response only while the pane is still blocked and the dialog
 has not already been answered. A changed prompt or choice set creates a new
@@ -1181,6 +1225,36 @@ its dialog while text is typed into it.
   "text": "1. Yes"
 }
 ```
+
+#### Several answers
+
+A dialog with `multi_select` is answered with `choices`: all of the dialog's
+`choices` that are to end up ticked, whatever is ticked now. A row left out is
+unticked. `text`, when the dialog's `raw_input_allowed` is `true`, is typed
+into the row that takes one and is submitted beside them. At least one of the
+two must hold an answer, and the rules for [free text](#free-text-answers)
+apply to `text`.
+
+```json
+{
+  "type": "respond_dialog",
+  "request_id": "answer-8",
+  "pane_id": "pane-7",
+  "host_id": "buildbox",
+  "dialog_id": "dlg-dc692423ff93e867ccf434e9",
+  "revision": 1,
+  "choices": ["1. [ ] Unit fast", "3. [ ] Fixtures goldens"],
+  "text": "the slow ones at night"
+}
+```
+
+The relay presses only the rows that have to change, reads the pane until it
+shows exactly the wanted answer, submits it, and acknowledges once the question
+has left the screen. This takes a second or two on a slow host, so a client
+should wait longer for this answer than for others. When the pane does not come
+to show the answer, nothing is submitted: the relay answers `HERDR_FAILED`, the
+dialog stays answerable, and `checked` says what is ticked. Sending the same
+answer again is safe.
 
 ### `agent_event`
 
@@ -1513,6 +1587,9 @@ These are all code and message pairs produced through `command_error`.
 | `STALE_DIALOG` | `Dialog is stale` or `Dialog revision is stale` | A `respond_dialog` command names a replaced dialog or mismatched revision. |
 | `DIALOG_ALREADY_ANSWERED` | `Dialog was already answered` | A different request attempts to answer a consumed dialog. |
 | `INVALID_REQUEST` | `text is required` | A `respond_dialog` has no `text`, or only whitespace. |
+| `INVALID_REQUEST` | `choices is required: this question takes several answers` | A `respond_dialog` for a `multi_select` dialog has no `choices`, or not an array of strings. |
+| `INVALID_REQUEST` | `choices or text is required` | A `respond_dialog` for a `multi_select` dialog holds no answer. |
+| `INVALID_REQUEST` | `text must be a string` | The `text` beside `choices` is something else. |
 | `INVALID_REQUEST` | `text is too long` | A `respond_dialog` `text` is longer than `server_info.max_prompt_chars`. |
 | `RESPONSE_NOT_ALLOWED` | `Response is not an option for this dialog` | The response is not bound to the current dialog choices, and is not [free text](#free-text-answers) the dialog accepts. |
 | `ROOT_NOT_ALLOWED` | `Folder root is not configured for this host` | A project operation names a root handle absent from the host configuration. |
