@@ -16,6 +16,7 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         path = os.path.join(directory, "store.db")
         self.enterContext(patch.object(config, "OPENCODE_DB", path))
         db = sqlite3.connect(path)
+        self.db = db
         self.addCleanup(db.close)
         db.executescript("""
             CREATE TABLE session_v2(id TEXT, directory TEXT, parent_id TEXT, time_updated INT);
@@ -79,7 +80,7 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_ref_cannot_use_directory_fallback(self):
         self.rows[2]["agent_session"]["value"] = "../bad"
         await transport._poll_once()
-        self.assertIsNone(self.read("original"))
+        self.assertEqual(transcripts.blocks.pane_blocks("original", host_id="lab")[0], [])
 
     async def test_same_id_replaced_while_raw_read_is_in_flight(self):
         import threading
@@ -144,13 +145,96 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws.sent[-1]["output_blocks"][0]["markdown"], "original")
         self.assertEqual(store.call_count, 1)
 
-    async def test_pushed_sibling_invalidates_unpinned_directory_only(self):
+    async def test_new_opencode_pane_waits_for_its_own_session(self):
+        # A previous session still fills a whole page, even with no sibling pane.
+        self.db.executemany(
+            "INSERT INTO session_message VALUES (?, 'recent', 'assistant', ?, ?, ?)",
+            [(f"m{i}", i, '{"content":[{"type":"text","text":"old"}]}', i) for i in range(2, 201)],
+        )
+        self.db.commit()
+        self.rows[2] = dict(pane_id="new", agent="opencode", cwd="/lab/solo", agent_status="idle")
+        await transport._poll_once()
+        blocks, signature = transcripts.blocks.pane_blocks("new", host_id="lab")
+        self.assertEqual(blocks, [])
+        self.assertIsNotNone(signature)
+        page, _, meta = transcripts.blocks.pane_block_page("new", host_id="lab")
+        self.assertEqual(page, [])
+        self.assertEqual(meta["total"], 0)
+
+        self.rows[2]["agent_session"] = dict(kind="id", value="fresh")
+        await transport._poll_once()
+        self.assertEqual(transcripts.blocks.pane_blocks("new", host_id="lab")[0], [])
+        self.db.execute("INSERT INTO session_v2 VALUES ('fresh', '/lab/solo', NULL, 5)")
+        self.db.execute(
+            "INSERT INTO session_message VALUES ('mnew', 'fresh', 'user', 1, ?, 1)",
+            (json.dumps({"text": "first prompt"}),),
+        )
+        self.db.commit()
+        blocks, _ = transcripts.blocks.pane_blocks("new", host_id="lab")
+        self.assertEqual([block["text"] for block in blocks], ["first prompt"])
+
+    async def test_unbound_remote_opencode_serves_only_terminal_output(self):
+        del self.rows[2]["agent_session"]
+        agents, _ = await herdr.get_all_agents()
+        for agent in agents:
+            agent["remote"] = "buildbox"
+        state.publish_pane_routes(agents)
+
+        class Socket:
+            sent = []
+
+            async def __aiter__(self):
+                for command in ("subscribe_pane", "read_pane"):
+                    yield json.dumps(dict(type=command, pane_id="original", host_id="lab"))
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+        ws = Socket()
+        with (patch.object(herdr, "read_pane", return_value="terminal"),
+              patch.object(transcripts.opencode, "read_opencode") as store):
+            await server.handle_client(ws)
+        store.assert_not_called()
+        frames = [frame for frame in ws.sent if frame["type"] == "pane_content"]
+        self.assertEqual([frame.get("content") for frame in frames], [None, "terminal"])
+        self.assertEqual([frame["output_blocks"] for frame in frames], [[], []])
+
+    async def test_opencode_subscription_clears_once_and_resumes_after_id_change(self):
+        class Socket:
+            windows = []
+
+            async def send(self, raw):
+                frame = json.loads(raw)
+                if frame["type"] == "pane_content":
+                    self.windows.append([block["markdown"] for block in frame["output_blocks"]])
+
+        ws = Socket()
+        state.subscriptions[ws] = ("lab", "original")
+        await transport._poll_once()
         del self.rows[2]["agent_session"]
         await transport._poll_once()
+        await transport._poll_once()
+        self.rows[2]["agent_session"] = dict(kind="id", value="recent")
+        with patch.object(transcripts.opencode, "read_opencode", return_value=None):
+            await transport._poll_once()
+        self.assertEqual(ws.windows, [["original"], []])  # A failed read is not a new window.
+        await transport._poll_once()
+        self.assertEqual(ws.windows, [["original"], [], ["recent"]])
+
+    async def unpinned_claude(self):
+        self.rows[2]["agent"] = "claude"
+        del self.rows[2]["agent_session"]
+        self.enterContext(patch.object(transcripts.claude, "read_transcript", return_value=("path", "body")))
+        self.enterContext(patch.object(transcripts.claude, "cached_transcript_to_blocks",
+                                       return_value=[{"markdown": "recent"}]))
+        await transport._poll_once()
+        self.assertEqual(self.read("original"), "recent")
+
+    async def test_pushed_sibling_invalidates_unpinned_directory_only(self):
+        await self.unpinned_claude()
         key = ("lab", "original")
         previous = state.pane_cwd_map[key]
-        self.assertEqual(self.read("original"), "recent")
-        state.discover_pane(("lab", "new"), "/lab/solo", "opencode", None)
+        state.discover_pane(("lab", "new"), "/lab/solo", "claude", None)
         self.assertFalse(state.route_current(key, previous))
         self.assertIsNone(self.read("original"))
         self.assertIsNone(self.read("new"))
@@ -206,12 +290,11 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pane_content", [frame["type"] for frame in ws.sent])
 
     async def test_poll_cannot_undo_a_sibling_discovered_during_gather(self):
-        del self.rows[2]["agent_session"]
-        await transport._poll_once()
+        await self.unpinned_claude()
         stale = await herdr.get_all_agents()
 
         async def gather():
-            state.discover_pane(("lab", "new"), "/lab/solo", "opencode", None)
+            state.discover_pane(("lab", "new"), "/lab/solo", "claude", None)
             return stale
 
         with patch.object(herdr, "get_all_agents", gather):

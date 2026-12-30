@@ -360,9 +360,12 @@ are unaffected: those transcripts are read over SSH as the remote user.
 Herdr session references are treated as untrusted correlation hints. Claude IDs
 and Codex IDs must be UUIDs, references are bound to the pane's harness, explicit
 local or remote paths must resolve below `HERDR_CLAUDE_PROJECTS`, and a Codex
-rollout must be a regular file, not a link, below the Codex sessions root. A missing exact session
-returns no structured blocks; it is never replaced with the newest transcript
-from the same working directory.
+rollout must be a regular file, not a link, below the Codex sessions root.
+Codex and OpenCode require an exact session ID on local and SSH hosts.
+If OpenCode shows only terminal output after the first prompt, check that
+Herdr reports an `agent_session` of kind `id` for the pane and that the ID
+exists in the configured OpenCode database. The relay never substitutes
+the newest OpenCode session in the working directory.
 
 ## What this repo does not contain
 

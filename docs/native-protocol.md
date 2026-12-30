@@ -617,7 +617,8 @@ never derives a name from cwd, project, pane order, or SSH routing.
 
 Returns recent terminal text, structured transcript blocks, or both. A
 `read_pane` response always has `content` and includes `output_blocks` when the
-relay can correlate a Claude, Codex or OpenCode transcript. `subscribe_pane` and live
+relay can correlate a Claude, Codex or OpenCode transcript or explicitly clear
+an OpenCode window. `subscribe_pane` and live
 subscription updates contain `output_blocks` without `content`.
 
 | Name | Type | Presence | Meaning |
@@ -682,8 +683,14 @@ subscribed to that `pane_id`, and only when the transcript signature changes.
 Internal Herdr session references are never exposed. The relay binds them to the
 pane harness, validates Claude and Codex session UUIDs, constrains explicit
 transcript paths and Codex rollouts to the configured store root, and returns no
-blocks when an exact reference is missing. A Codex rollout is found from its
-session UUID alone, never from a pane's working directory.
+blocks when a supplied reference is invalid or its session cannot be found.
+Codex and OpenCode require an exact session ID. A new OpenCode pane can send
+terminal content before its first prompt. An absent or invalid OpenCode ID,
+a confirmed missing session row or a session without messages produces
+`output_blocks: []`. Clients should clear the previous live window and show
+terminal content. A failed store read omits the field and preserves the window.
+Existing subscribers receive structured blocks as messages become available.
+Only Claude can use an unambiguous working directory when no reference was supplied.
 
 ### `command_ack`
 

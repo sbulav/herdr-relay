@@ -3671,9 +3671,9 @@ class OpenCodeStoreTests(unittest.TestCase):
             if part_rows else (),
         )
 
-    def blocks(self, cwd="/repo", session_id=None):
+    def blocks(self, session_id="ses_live"):
         with patch.object(herdr_relay.config, "OPENCODE_DB", self.db_path):
-            document = herdr_relay.transcripts.opencode.read_opencode(cwd, session_id=session_id)
+            document = herdr_relay.transcripts.opencode.read_opencode(session_id)
         return document, herdr_relay.transcripts.opencode.opencode_to_blocks(document)
 
     def test_v2_structured_error_wins_over_partial_output(self):
@@ -3682,7 +3682,7 @@ class OpenCodeStoreTests(unittest.TestCase):
                           "content": [{"type": "text", "text": "partial"}]}}
         self.build(self.V2_SCHEMA, sessions=[("s", None, "/repo", 1)],
                    messages=[("m", "s", "assistant", 1, {"content": [tool]})])
-        _, blocks = self.blocks()
+        _, blocks = self.blocks("s")
         self.assertTrue(blocks[0]["error"])
         self.assertEqual(blocks[0]["result"], "command failed")
 
@@ -3693,7 +3693,7 @@ class OpenCodeStoreTests(unittest.TestCase):
         tools.insert(0, dict(type="tool", id="small", name="shell", state=dict(status="error", error="denied")))
         self.build(self.V2_SCHEMA, sessions=[("s", None, "/repo", 1)],
                    messages=[("m", "s", "assistant", 1, {"content": tools})])
-        document, blocks = self.blocks()
+        document, blocks = self.blocks("s")
         self.assertLessEqual(json.dumps(document).count("\\u044f") * 6, 65536)
         self.assertEqual(blocks[-1]["result"], "я" * 4000)
         self.assertEqual(blocks[0]["result"], "denied")
@@ -3731,7 +3731,7 @@ class OpenCodeStoreTests(unittest.TestCase):
                     self.build(self.V2_SCHEMA + self.PART_SCHEMA, sessions=[("s", None, "/repo", 1)],
                                messages=[("m", "s", "assistant", 1, {"content": tools})],
                                parts=[("m", "s", i, t) for i, t in enumerate(tools)] if layout == "parts" else ())
-                _, blocks = self.blocks()
+                _, blocks = self.blocks("s")
                 self.assertEqual(blocks[0]["result"], "ok")
                 self.assertEqual(blocks[1]["result"], "")
                 self.assertEqual(blocks[2]["result"], "failed")
@@ -3768,7 +3768,7 @@ class OpenCodeStoreTests(unittest.TestCase):
 
     def test_v2_lookup_by_session_id(self):
         self.v2_session()
-        document, blocks = self.blocks(cwd=None, session_id="ses_sub")
+        document, blocks = self.blocks("ses_sub")
         self.assertEqual(document["session_id"], "ses_sub")
         self.assertEqual(blocks[0]["text"], "subagent")
 
@@ -3794,7 +3794,7 @@ class OpenCodeStoreTests(unittest.TestCase):
             db.commit()
         finally:
             db.close()
-        _document, blocks = self.blocks()
+        _document, blocks = self.blocks("ses_1")
         self.assertEqual([(block["id"], block["text"]) for block in blocks], [("o:p1", "hi")])
 
     def test_store_without_sessions_reads_as_nothing(self):
@@ -3823,7 +3823,9 @@ class OpenCodeStoreTests(unittest.TestCase):
             )
 
         with patch.object(herdr_relay.transcripts.opencode.subprocess, "run", side_effect=ssh):
-            remote = herdr_relay.transcripts.opencode.read_opencode("/repo", remote="buildbox")
+            remote = herdr_relay.transcripts.opencode.read_opencode("ses_live", remote="buildbox")
+            missing = herdr_relay.transcripts.opencode.read_opencode("ses_missing", remote="buildbox")
+        self.assertEqual(missing, {"session_id": "ses_missing", "updated": None, "rows": []})
         self.assertTrue(captured["command"].startswith("python3 -c "))
         self.assertEqual(remote, json.loads(json.dumps(local)))
 

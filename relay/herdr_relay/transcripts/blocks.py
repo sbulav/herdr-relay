@@ -1,8 +1,7 @@
 """Which store a pane's transcript comes from, and whether it may be streamed.
 
-The guard here is the interesting part: without a session ref from herdr, cwd is
-the only correlation available, so two panes running the same agent in the same
-directory must stream nothing rather than each other's output.
+Only Claude supports a working-directory fallback. OpenCode can start in a
+directory with historical sessions before assigning the new pane a session ID.
 """
 import json
 import os
@@ -24,15 +23,9 @@ def _transcript(pane_id, block_limit=config.TRANSCRIPT_BLOCK_LIMIT, max_bytes=No
 def _read_transcript(info, ref, block_limit, max_bytes):
     cwd, agent, remote, ambiguous = info
     usable_ref = refs.validated(agent, ref)
-    # A session ref correlates a pane directly; without one cwd remains the
-    # fallback and ambiguous same-agent panes must not stream each other's output.
-    if (
-        agent not in ("claude", "codex", "opencode")
-        or (ref is not state.NO_REF and not usable_ref)
-        or (ref is state.NO_REF and (not cwd or ambiguous))
-    ):
-        return None, None, None
     if agent == "claude":
+        if not usable_ref and (ref is not state.NO_REF or not cwd or ambiguous):
+            return None, None, None
         try:
             transcript_kwargs = {"max_bytes": max_bytes}
             if usable_ref and usable_ref["kind"] == "path":
@@ -54,10 +47,13 @@ def _read_transcript(info, ref, block_limit, max_bytes):
             return None, None, None
         blocks = claude.cached_transcript_to_blocks(path, body, limit=block_limit)
         return blocks, hash((path, len(body), hash(body))), {"source": path, "truncated": len(body) >= int(max_bytes or config.TRANSCRIPT_MAX_BYTES)}
+    if agent == "opencode" and not usable_ref:
+        # Omitting output_blocks leaves the client's previous transcript intact.
+        # Give an empty window a stable signature so it is only pushed once.
+        return [], "opencode-unbound", None
+    if not usable_ref or agent not in ("codex", "opencode"):
+        return None, None, None
     if agent == "codex":
-        # A rollout is named by its session alone; there is no cwd to fall back on.
-        if not usable_ref:
-            return None, None, None
         path, body = codex.read_rollout(usable_ref["value"], remote, max_bytes=max_bytes)
         if not body:
             return None, None, None
@@ -65,9 +61,7 @@ def _read_transcript(info, ref, block_limit, max_bytes):
             path, body, limit=block_limit, parse=codex.rollout_to_blocks
         )
         return blocks, hash((path, len(body), hash(body))), {"source": path, "truncated": len(body) >= int(max_bytes or config.TRANSCRIPT_MAX_BYTES)}
-    document = opencode.read_opencode(
-        cwd, remote, session_id=usable_ref["value"] if usable_ref else None
-    )
+    document = opencode.read_opencode(usable_ref["value"], remote)
     if not document:
         return None, None, None
     blocks = opencode.opencode_to_blocks(document, limit=block_limit)
