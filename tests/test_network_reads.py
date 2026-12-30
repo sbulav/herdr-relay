@@ -131,6 +131,32 @@ class NetworkReadsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order, ["first", "second"])
         self.assertEqual([frame.get("request_id") for frame in ws.sent], [None, None, "first", "second"])
 
+    async def test_close_after_text_and_enter_drains_both_in_order(self):
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        calls = []
+
+        def run(*args, **kwargs):
+            calls.append(args[1])
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(2)
+
+        class Closing(Socket):
+            close_code = None
+
+            async def __aiter__(self):
+                yield json.dumps(dict(type="send_text", host_id="lab", pane_id="x", text="test"))
+                await entered.wait()
+                yield json.dumps(dict(type="send_keys", host_id="lab", pane_id="x", keys=["Enter"]))
+                self.close_code = 1000
+                release.set()
+
+        state.known_pane_keys.add(("lab", "x"))
+        with patch.object(herdr, "run_herdr", side_effect=run):
+            await asyncio.wait_for(server.handle_client(Closing()), 3)
+        self.assertEqual(calls, ["send-text", "send-keys"])
+
     async def test_refresh_disconnect_releases_request(self):
         ws = Socket([{"type": "refresh_dashboard", "request_id": "dash"}])
         with patch.object(transport, "wake_poll_loop") as wake:

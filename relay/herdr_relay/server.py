@@ -265,7 +265,9 @@ async def handle_client(ws):
             raw = await inbox.get()
             if isinstance(raw, Exception):
                 raise raw
-            if raw is _END or getattr(ws, "close_code", None) is not None:
+            # The close handshake can finish while a host call is pending.
+            # Drain frames received before EOF, including a queued Enter.
+            if raw is _END:
                 break
             try:
                 msg = json.loads(raw)
@@ -297,7 +299,8 @@ async def handle_client(ws):
                 audit("rate_limited", ip, device, pane_id, f"type={msg_type}")
                 await ws.send(json.dumps(ratelimit.rejection(msg_type, request_id)))
             elif msg_type == "connection_probe":
-                await ws.send(json.dumps(protocol.command_error(None, "INVALID_REQUEST", "Expected a small probe without request_id")))
+                # Larger or ID-bearing legacy probes retain normal ordering.
+                await ws.send(json.dumps(protocol.connection_alive()))
             elif msg_type in ("refresh_dashboard", "read_history"):
                 if not isinstance(request_id, str) or not projects.REQUEST_ID_RE.fullmatch(request_id):
                     await ws.send(json.dumps(protocol.command_error(None, "INVALID_REQUEST", "request_id is required")))
