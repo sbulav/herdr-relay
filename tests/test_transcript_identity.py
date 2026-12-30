@@ -328,23 +328,30 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws.windows, [["original"], [], ["recent"]])
 
     async def test_read_without_subscription_clears_on_session_switch_during_outage(self):
+        # The socket reader can read ahead. Change the store only after the
+        # corresponding response, exactly as an interactive client would.
+        answered = asyncio.Queue()
         class Socket:
             frames = []
 
             async def __aiter__(socket):
                 read = json.dumps(dict(type="read_pane", pane_id="original", host_id="lab"))
                 yield read
+                await asyncio.wait_for(answered.get(), 1)
                 with patch.object(config, "OPENCODE_DB", config.OPENCODE_DB + ".missing"):
                     yield read
+                    await asyncio.wait_for(answered.get(), 1)
                     self.rows[2]["agent_session"]["value"] = "recent"
                     await transport._poll_once()
                     yield read
+                    await asyncio.wait_for(answered.get(), 1)
                 yield read
 
             async def send(socket, raw):
                 frame = json.loads(raw)
                 if frame["type"] == "pane_content":
                     socket.frames.append(frame.get("output_blocks"))
+                    answered.put_nowait(True)
 
         ws = Socket()
         with patch.object(herdr, "read_pane", return_value="terminal"):
