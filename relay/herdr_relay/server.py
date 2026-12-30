@@ -256,6 +256,9 @@ async def handle_client(ws):
                 log.warning("Rate limited %s from %s (%s)", msg_type, ip, device)
                 audit("rate_limited", ip, device, pane_id, f"type={msg_type}")
                 await ws.send(json.dumps(ratelimit.rejection(msg_type, request_id)))
+            elif msg_type == "connection_probe":
+                # Never wait for host discovery, re-read a pane or echo client data.
+                await ws.send(json.dumps(protocol.connection_alive()))
             elif msg_type in ("refresh_dashboard", "read_history"):
                 if not isinstance(request_id, str) or not projects.REQUEST_ID_RE.fullmatch(request_id):
                     await ws.send(json.dumps(protocol.command_error(None, "INVALID_REQUEST", "request_id is required")))

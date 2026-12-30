@@ -1,6 +1,6 @@
 """Per-connection token buckets for the commands that reach a real host.
 
-Every command metered here ends in a subprocess: a herdr CLI call, an ssh hop, or
+Except for the lightweight connection probe, metered commands can trigger a herdr CLI call, an ssh hop, or
 a filesystem walk on a polled host. The relay is reachable from the public
 internet behind one shared secret (#18), so a single authenticated connection
 looping on `send_keys` is both a denial of service against the host and a way to
@@ -38,6 +38,7 @@ HOST_COMMANDS = frozenset({
     "read_pane",
     "read_history",
     "refresh_dashboard",
+    "connection_probe",
     "subscribe_pane",
     "catalog_refresh",
     "create_tab",
