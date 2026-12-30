@@ -522,7 +522,7 @@ async def handle_client(ws):
                         continue
                 try:
                     if paged:
-                        blocks, _, page_meta = await asyncio.to_thread(
+                        blocks, sig, page_meta = await asyncio.to_thread(
                             transcripts.blocks.pane_block_page, pane_id, limit=block_limit, before=before,
                             max_bytes=max_bytes, host_id=pane_key[0],
                         )

@@ -1338,7 +1338,9 @@ current window. Otherwise use legacy `read_pane` paging. Send a unique
 `request_id`, `host_id`, `pane_id`, `before` (the first block ID), the token and
 optional positive integer `block_limit` and `max_bytes`. The token binds the
 host, pane, transcript source and cursor block, so an append can coexist with
-the page. It is not a durable history revision or a hash of the whole prefix.
+the page. Budget-dependent tool previews do not participate in the anchor.
+If a tail starts with an unpaired result the wider history read keeps that
+result separate from its call at the boundary. It is not a durable history revision or a hash of the whole prefix.
 
 A `pane_history` reply echoes those identities and carries `output_blocks`,
 `output_total`, `output_has_more` and optionally `output_truncated`. When more
@@ -1352,7 +1354,9 @@ evidence of fresh terminal content.
 Refusals use `command_error` and the request ID. `INVALID_CURSOR` means the
 source changed or the anchor disappeared or changed. Fetch a fresh live window
 before requesting more. `HISTORY_UNAVAILABLE` means the transcript could not
-be read. `HISTORY_TOO_LARGE` means even one block does not fit. The common
+be read. `HISTORY_TOO_LARGE` means even one block does not fit. On an
+explicit retry clients may use legacy `read_pane` paging with the same cursor,
+which allows one oversized block. The common
 `INVALID_REQUEST` and `RATE_LIMITED` errors apply as well. See the paired
 `contract/native/read_history.json` and `contract/native/pane_history.json`
 examples.

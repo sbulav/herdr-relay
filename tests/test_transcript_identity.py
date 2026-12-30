@@ -316,6 +316,10 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "OPENCODE_DB", config.OPENCODE_DB + ".missing"):
             await transport._poll_once()
             self.assertEqual(ws.windows, [["original"]])
+            # A transient offline poll must not forget the window held by this socket.
+            row = self.rows.pop()
+            await transport._poll_once()
+            self.rows.append(row)
             self.rows[2]["agent_session"]["value"] = "recent"
             await transport._poll_once()
             await transport._poll_once()
@@ -445,3 +449,42 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
             ssh.return_value.returncode = 1
             self.assertIsNone(transcripts.opencode.read_opencode("original", remote="buildbox"))
             ssh.assert_called_once()
+
+    async def test_real_jsonl_cut_between_tool_call_and_result_is_pageable(self):
+        for agent in ("claude", "codex"):
+            session_id = "00000000-0000-4000-8000-000000000001"
+            use = dict(type="tool_use", name="shell", id="call", input={"command": "pwd"})
+            result = dict(type="tool_result", tool_use_id="call", content="answer")
+            rows = [
+                dict(type="assistant", uuid="first", message=dict(content="earlier")),
+                dict(type="assistant", uuid="call", message=dict(content=[use]), padding="x" * 2048),
+                dict(type="user", uuid="reply", message=dict(content=[result])),
+            ]
+            if agent == "codex":
+                rows = [dict(type="response_item", payload=item) for item in [
+                    dict(type="message", role="assistant", id="first", content=[dict(type="output_text", text="earlier")]),
+                    dict(type="function_call", id="cmd", call_id="call", name="shell", arguments="{}", padding="x" * 2048),
+                    dict(type="function_call_output", id="reply", call_id="call", output="answer"),
+                ]]
+            directory = os.path.dirname(config.OPENCODE_DB)
+            path = os.path.join(directory, "rollout-now-" + session_id + ".jsonl")
+            with open(path, "w") as out:
+                out.write("\n".join(map(json.dumps, rows)) + "\n")
+            self.rows[2].update(agent=agent, agent_session=dict(kind="id", value=session_id))
+            await transport._poll_once()
+            if agent == "claude":
+                self.rows[2]["agent_session"] = dict(kind="path", value=path)
+                await transport._poll_once()
+            with (patch.object(config, "CLAUDE_PROJECTS", directory),
+                  patch.object(config, "TRANSCRIPT_MAX_BYTES", 512),
+                  patch.object(config, "CODEX_SESSIONS", directory)):
+                tail, sig = transcripts.blocks.pane_blocks("original", host_id="lab")
+                self.assertEqual(tail[0]["label"], "Tool result")
+                request = dict(host_id="lab", pane_id="original", request_id="page", before=tail[0]["id"],
+                               source_generation=sig.generation, block_limit=1)
+                page = transcripts.blocks.history_response(request)
+                self.assertEqual(page["type"], "pane_history", agent)
+                self.assertEqual(page["output_blocks"][0]["kind"], "tool")
+                request.update(before=page["output_next_cursor"], source_generation=page["next_source_generation"])
+                page = transcripts.blocks.history_response(request)
+                self.assertEqual(page["output_blocks"][0]["markdown"], "earlier")

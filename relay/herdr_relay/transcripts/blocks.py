@@ -13,18 +13,18 @@ from typing import NamedTuple
 from .. import config, state
 from . import claude, codex, opencode, refs
 
-def _transcript(pane_id, block_limit=config.TRANSCRIPT_BLOCK_LIMIT, max_bytes=None, host_id=None):
+def _transcript(pane_id, block_limit=config.TRANSCRIPT_BLOCK_LIMIT, max_bytes=None, host_id=None, split_result=None):
     """Resolve and parse one pane transcript, keeping the security checks in one place."""
     key, info, ref = state.transcript_route(host_id, pane_id)
     if info is None:
         return None, None, None
-    blocks, signature, meta = _read_transcript(info, ref, block_limit, max_bytes)
+    blocks, signature, meta = _read_transcript(info, ref, block_limit, max_bytes, split_result)
     if not state.route_current(key, info):
         return None, None, None
     return blocks, signature, meta
 
 
-def _read_transcript(info, ref, block_limit, max_bytes):
+def _read_transcript(info, ref, block_limit, max_bytes, split_result=None):
     cwd, agent, remote, ambiguous = info
     usable_ref = refs.validated(agent, ref)
     if agent == "claude":
@@ -49,7 +49,8 @@ def _read_transcript(info, ref, block_limit, max_bytes):
             return None, None, None
         if not body:
             return None, None, None
-        blocks = claude.cached_transcript_to_blocks(path, body, limit=block_limit)
+        blocks = (claude.transcript_to_blocks(body, limit=block_limit, split_result=split_result)
+                  if split_result else claude.cached_transcript_to_blocks(path, body, limit=block_limit))
         return blocks, hash((path, len(body), hash(body))), {"source": path, "truncated": len(body) >= int(max_bytes or config.TRANSCRIPT_MAX_BYTES)}
     if agent == "opencode" and not usable_ref:
         # Omitting output_blocks leaves the client's previous transcript intact.
@@ -61,9 +62,10 @@ def _read_transcript(info, ref, block_limit, max_bytes):
         path, body = codex.read_rollout(usable_ref["value"], remote, max_bytes=max_bytes)
         if not body:
             return None, None, None
-        blocks = claude.cached_transcript_to_blocks(
-            path, body, limit=block_limit, parse=codex.rollout_to_blocks
-        )
+        blocks = (codex.rollout_to_blocks(body, limit=block_limit, split_result=split_result)
+                  if split_result else claude.cached_transcript_to_blocks(
+                      path, body, limit=block_limit, parse=codex.rollout_to_blocks
+                  ))
         return blocks, hash((path, len(body), hash(body))), {"source": path, "truncated": len(body) >= int(max_bytes or config.TRANSCRIPT_MAX_BYTES)}
     document = opencode.read_opencode(usable_ref["value"], remote)
     if not document:
@@ -95,7 +97,19 @@ def generation(host_id, pane_id, source, anchor):
         data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
         return hashlib.blake2s(data, key=_GENERATION_KEY, digest_size=16).hexdigest()
 
-    return fingerprint([host_id, pane_id, source]) + "." + fingerprint(anchor)
+    # A wider JSONL read can see a call that the tail missed. Preserve the
+    # standalone result boundary for that request rather than folding it away.
+    split = anchor.get("kind") == "tool" and anchor.get("label") == "Tool result"
+    if anchor.get("kind") == "tool" and not split:
+        # Appending a result or evicting an old preview must not change the
+        # identity of the call. Claude and Codex append previews to text too.
+        dynamic = {"result", "result_truncated", "error"}
+        if not anchor["id"].startswith("o:"):
+            dynamic.add("text")
+        anchor = {k: v for k, v in anchor.items() if k not in dynamic}
+    clean = {k: re.sub(r"[\ud800-\udfff]", "�", v) if isinstance(v, str) else v
+             for k, v in anchor.items()}
+    return fingerprint([host_id, pane_id, source]) + "." + fingerprint(clean) + (".result" if split else "")
 
 
 def add_history_cursor(frame, signature):
@@ -120,6 +134,7 @@ def history_response(msg):
     blocks, _, meta = _transcript(
         pane, block_limit=config.TRANSCRIPT_HISTORY_BLOCK_LIMIT,
         max_bytes=config.TRANSCRIPT_HISTORY_MAX_BYTES, host_id=host,
+        split_result=before if token.endswith(".result") else None,
     )
     if not blocks or not meta or not meta.get("source"):
         return protocol.command_error(request_id, "HISTORY_UNAVAILABLE", "Transcript unavailable")

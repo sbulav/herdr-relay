@@ -84,9 +84,6 @@ def publish_pane_routes(agents):
             key = stream[1:]
             if key not in routes or routes[key] is not pane_cwd_map.get(key):
                 stream_sigs.pop(stream, None)
-        for stream in list(window_routes):
-            if stream[1:] not in routes:
-                window_routes.pop(stream)
         known_pane_keys.clear()
         known_pane_keys.update(routes)
         pane_hosts.clear()

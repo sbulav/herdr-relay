@@ -90,3 +90,12 @@ class NetworkReadsTest(unittest.IsolatedAsyncioTestCase):
             await server.handle_client(ws)
             self.assertEqual(wake.call_count, 2)
         self.assertNotIn(ws, state.snapshot_requests)
+
+    def test_preview_eviction_and_repaired_unicode_preserve_the_anchor(self):
+        token = transcripts.blocks.generation
+        for anchor, updated in [
+            (dict(id="o:call", kind="tool", text="ls", result="done"),
+             dict(id="o:call", kind="tool", text="ls", result="", result_truncated=True)),
+            (dict(id="t", markdown=chr(0xd83d)), dict(id="t", markdown="�")),
+        ]:
+            self.assertEqual(token("lab", "x", "s", anchor), token("lab", "x", "s", updated))
