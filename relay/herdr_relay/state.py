@@ -8,6 +8,8 @@ Nothing here is a configuration value and nothing here is derived from one; this
 is live state, rebuilt from scratch on every start.
 """
 import asyncio
+import threading
+from collections import Counter
 
 clients = set()
 last_statuses = {}
@@ -46,6 +48,75 @@ pane_statuses = {}  # (host_id, pane_id) -> latest observed status for live meta
 
 
 AMBIGUOUS = object()
+
+# The event loop publishes routing data. Transcript workers take a snapshot
+# under this lock, then do all filesystem and SSH work outside it.
+_route_lock = threading.Lock()
+NO_REF = object()
+discovery_generation = 0
+
+
+def publish_pane_routes(agents):
+    counts = Counter((a.get("remote"), a["cwd"], a["agent"]) for a in agents
+                     if a.get("agent") in ("claude", "opencode") and a.get("cwd"))
+    routes = {}
+    refs = {}
+    by_pane = {}
+    for agent in agents:
+        key = pane_key(agent.get("host_id") or agent.get("host"), agent["pane_id"])
+        by_pane.setdefault(key[1], set()).add(key[0])
+        cwd, harness, remote = agent.get("cwd", ""), agent.get("agent", ""), agent.get("remote")
+        ambiguous = "_session_ref" not in agent and counts[remote, cwd, harness] > 1
+        routes[key] = (cwd, harness, remote, ambiguous)
+        if "_session_ref" in agent:
+            refs[key] = agent["_session_ref"]
+
+    with _route_lock:
+        # Keep the same route object across unchanged polls. A replacement,
+        # even removal followed by reuse of the same pane id, invalidates reads.
+        for key, route in routes.items():
+            if (pane_cwd_map.get(key) == route
+                    and pane_session_refs.get(key, NO_REF) == refs.get(key, NO_REF)):
+                routes[key] = pane_cwd_map[key]
+        for stream in list(stream_sigs):
+            key = stream[1:]
+            if key not in routes or routes[key] is not pane_cwd_map.get(key):
+                stream_sigs.pop(stream, None)
+        known_pane_keys.clear()
+        known_pane_keys.update(routes)
+        pane_hosts.clear()
+        pane_hosts.update(by_pane)
+        pane_cwd_map.clear()
+        pane_cwd_map.update(routes)
+        pane_session_refs.clear()
+        pane_session_refs.update(refs)
+
+
+def discover_pane(key, cwd, harness, remote):
+    global discovery_generation
+    # A hook cannot establish an exact session or unambiguous directory.
+    # Withhold structured output until the next complete poll.
+    with _route_lock:
+        discovery_generation += 1
+        # Also retire any sibling relying on a now-ambiguous cwd.
+        for other, route in pane_cwd_map.items():
+            if other not in pane_session_refs and route == (cwd, harness, remote, False):
+                pane_cwd_map[other] = (cwd, harness, remote, True)
+        known_pane_keys.add(key)
+        pane_hosts.setdefault(key[1], set()).add(key[0])
+        pane_cwd_map[key] = (cwd, harness, remote, True)
+        pane_session_refs[key] = None
+
+
+def transcript_route(host_id, pane_id):
+    with _route_lock:
+        key = resolve(host_id, pane_id)
+        return key, pane_cwd_map.get(key), pane_session_refs.get(key, NO_REF)
+
+
+def route_current(key, route):
+    with _route_lock:
+        return key in known_pane_keys and pane_cwd_map.get(key) is route
 
 
 def pane_key(host_id, pane_id):

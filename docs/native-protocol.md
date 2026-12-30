@@ -817,6 +817,7 @@ host and Herdr failures are `command_error` (see [`create_tab`](#create_tab)).
 
 | Message | Trigger |
 | --- | --- |
+| `pane changed during read` | A pane disappeared or its transcript route changed during a read. Retry against the latest snapshot. |
 | `unknown pane_id` | A pane command names a pane absent from the latest poll or supplies a wrong `host_id`. |
 | `host_id required for ambiguous pane_id` | A legacy pane command omitted `host_id` while multiple current hosts expose that pane ID; the command is not sent to Herdr. |
 | `response not in allowlist` | Normalized `respond.text` is not globally safe or detected for that pane. |

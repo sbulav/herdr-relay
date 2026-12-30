@@ -12,22 +12,24 @@ from . import claude, codex, opencode, refs
 
 def _transcript(pane_id, block_limit=config.TRANSCRIPT_BLOCK_LIMIT, max_bytes=None, host_id=None):
     """Resolve and parse one pane transcript, keeping the security checks in one place."""
-    key = state.resolve(host_id, pane_id)
-    if key is None or key is state.AMBIGUOUS:
+    key, info, ref = state.transcript_route(host_id, pane_id)
+    if info is None:
         return None, None, None
-    info = state.pane_cwd_map.get(key)
-    if not info:
+    blocks, signature, meta = _read_transcript(info, ref, block_limit, max_bytes)
+    if not state.route_current(key, info):
         return None, None, None
+    return blocks, signature, meta
+
+
+def _read_transcript(info, ref, block_limit, max_bytes):
     cwd, agent, remote, ambiguous = info
-    ref_key = key
-    ref = state.pane_session_refs.get(ref_key)
     usable_ref = refs.validated(agent, ref)
     # A session ref correlates a pane directly; without one cwd remains the
     # fallback and ambiguous same-agent panes must not stream each other's output.
     if (
         agent not in ("claude", "codex", "opencode")
-        or (ref_key in state.pane_session_refs and not usable_ref)
-        or (ref_key not in state.pane_session_refs and (not cwd or ambiguous))
+        or (ref is not state.NO_REF and not usable_ref)
+        or (ref is state.NO_REF and (not cwd or ambiguous))
     ):
         return None, None, None
     if agent == "claude":
