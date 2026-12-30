@@ -15,7 +15,7 @@ from .. import config
 from . import claude
 
 
-def read_session(db, cwd, session_id, limit):
+def read_session(db, cwd, session_id, limit, result_limit=4000):
     """The newest top-level OpenCode session in cwd (or session_id) and its last parts.
 
     Rows are ``[role, message_id, time_created, part_id, part]``, oldest first.
@@ -48,6 +48,36 @@ def read_session(db, cwd, session_id, limit):
         return None
     session_id, updated = session
 
+    def decode(value):
+        try:
+            value = json.loads(value) if isinstance(value, str) else value
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    def compact(state):
+        # Keep one extra character so the mapper can report truncation.
+        reduced = {"input": state.get("input")}
+        if isinstance(state.get("title"), str):
+            reduced["title"] = state["title"][:200]
+        status = state.get("status")
+        if status not in ("completed", "error"):
+            return reduced
+        reduced["status"] = status
+        field = "error" if status == "error" else "output"
+        value = state.get(field)
+        if isinstance(value, str):
+            reduced[field] = value[:result_limit + 1]
+        elif isinstance(state.get("content"), list):
+            text = ""
+            for item in state["content"]:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    text += ("\n" if text else "") + item["text"][:result_limit + 1]
+                    if len(text) > result_limit:
+                        break
+            reduced[field] = text[:result_limit + 1]
+        return reduced
+
     if not v2:
         rows = [list(row) for row in db.execute(
             "SELECT json_extract(m.data, '$.role'), m.id, m.time_created, p.id, p.data "
@@ -56,6 +86,12 @@ def read_session(db, cwd, session_id, limit):
             "ORDER BY m.time_created DESC, p.time_created DESC, p.id DESC LIMIT ?",
             (session_id, limit),
         )]
+        for row in rows:
+            part = decode(row[-1])
+            if part and part.get("type") == "tool":
+                state = part.get("state")
+                row[-1] = {"type": "tool", "tool": part.get("tool"),
+                           "state": compact(state if isinstance(state, dict) else {})}
         rows.reverse()
         return {"session_id": session_id, "updated": updated, "rows": rows}
 
@@ -78,13 +114,6 @@ def read_session(db, cwd, session_id, limit):
         ):
             stored_parts.setdefault(message_id, []).append(data)
 
-    def decode(value):
-        try:
-            value = json.loads(value) if isinstance(value, str) else value
-        except ValueError:
-            return None
-        return value if isinstance(value, dict) else None
-
     rows = []
     for message_id, role, created, raw in messages:
         data = decode(raw) or {}
@@ -105,7 +134,7 @@ def read_session(db, cwd, session_id, limit):
             # Only what the blocks show crosses SSH; a tool's output can be large.
             rows.append([role, message_id, created, part_id, {
                 "type": part.get("type"), "text": part.get("text"),
-                "tool": part.get("name"), "state": {"input": state.get("input")},
+                "tool": part.get("name"), "state": compact(state),
             }])
     return {"session_id": session_id, "updated": updated, "rows": rows[-limit:]}
 
@@ -199,7 +228,19 @@ def opencode_to_blocks(document, limit=config.TRANSCRIPT_BLOCK_LIMIT):
             tool_state = part.get("state") if isinstance(part.get("state"), dict) else {}
             # OpenCode tool parts carry the same input dict shape as Claude's tool_use.
             summary = claude.summarize_tool(tool_state.get("input")) or str(tool_state.get("title") or "")[:200]
-            add("tool", label=part.get("tool") or "tool", text=summary, role="tool",
+            outcome = {}
+            status = tool_state.get("status")
+            if status in ("completed", "error"):
+                failed = status == "error"
+                value = tool_state.get("error" if failed else "output")
+                if failed:
+                    outcome["error"] = True
+                if isinstance(value, str):
+                    outcome["result"] = value[:claude._RESULT_LIMIT]
+                    outcome["result_truncated"] = len(value) > claude._RESULT_LIMIT
+                elif not failed:
+                    outcome["result"] = ""
+            add("tool", **outcome, label=part.get("tool") or "tool", text=summary, role="tool",
                 message_id=message_id, timestamp=timestamp,
                 _stable_id=f"o:{part_id}" if part_id else None)
     return blocks[-limit:]

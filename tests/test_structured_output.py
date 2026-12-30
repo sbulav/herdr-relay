@@ -3676,6 +3676,46 @@ class OpenCodeStoreTests(unittest.TestCase):
             document = herdr_relay.transcripts.opencode.read_opencode(cwd, session_id=session_id)
         return document, herdr_relay.transcripts.opencode.opencode_to_blocks(document)
 
+    def test_outcomes_across_both_store_formats(self):
+        states = [
+            {"status": "completed", "output": "ok", "content": [{"type": "text", "text": "ok"}]},
+            {"status": "completed"},
+            {"status": "error", "error": "failed"},
+            {"status": "error"},
+            {"status": "running", "output": "in progress"},
+            {"status": "future", "error": "unknown"},
+            {},
+        ]
+        for layout in ("v1", "inline", "parts"):
+            with self.subTest(layout=layout):
+                self.db_path = os.path.join(os.path.dirname(self.db_path), layout + ".db")
+                tools = [dict(id=str(n), type="tool", name="shell", tool="shell", state=state)
+                         for n, state in enumerate(states)]
+                if layout == "v1":
+                    db = sqlite3.connect(self.db_path)
+                    try:
+                        db.executescript(self.V1_SCHEMA)
+                        db.execute("INSERT INTO session VALUES ('s', '/repo', NULL, 1)")
+                        db.execute("INSERT INTO message VALUES ('m', 's', ?, 1)", (json.dumps({"role":"assistant"}),))
+                        db.executemany("INSERT INTO part VALUES (?, 'm', ?, ?)",
+                                       [(str(i), json.dumps(tool), i) for i, tool in enumerate(tools)])
+                        db.commit()
+                    finally:
+                        db.close()
+                else:
+                    self.build(self.V2_SCHEMA + self.PART_SCHEMA, sessions=[("s", None, "/repo", 1)],
+                               messages=[("m", "s", "assistant", 1, {"content": tools})],
+                               parts=[("m", "s", i, t) for i, t in enumerate(tools)] if layout == "parts" else ())
+                _, blocks = self.blocks()
+                self.assertEqual(blocks[0]["result"], "ok")
+                self.assertEqual(blocks[1]["result"], "")
+                self.assertEqual(blocks[2]["result"], "failed")
+                self.assertTrue(blocks[2]["error"])
+                self.assertTrue(blocks[3]["error"])
+                for block in blocks[4:]:
+                    self.assertNotIn("result", block)
+                    self.assertNotIn("error", block)
+
     def test_v2_inline_content(self):
         self.v2_session()
         document, blocks = self.blocks()
@@ -3689,8 +3729,9 @@ class OpenCodeStoreTests(unittest.TestCase):
         )
         self.assertEqual(blocks[3]["label"], "shell")
         self.assertEqual(blocks[0]["timestamp"], self.EPOCH_MS + 1)
-        # The tool's output stays on the host it was read on.
-        self.assertNotIn("xxxx", json.dumps(document))
+        self.assertEqual(blocks[3]["result"], "x" * 4000)
+        self.assertTrue(blocks[3]["result_truncated"])
+        self.assertNotIn("x" * 4002, json.dumps(document))
 
     def test_v2_part_rows_read_like_inline_content(self):
         self.v2_session()
