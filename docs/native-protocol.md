@@ -129,6 +129,7 @@ to one poll interval for the first `agents` broadcast.
 | `min_client` | integer | Required | Oldest client protocol revision this relay works with. |
 | `durable_start` | boolean | Required | Whether durable project starts, cancellation, recovery, and retry lineage are supported. |
 | `max_prompt_chars` | integer | Optional | Longest `send_prompt.text` this relay accepts, in characters. Absent from relays before 0.8.8. |
+| `priority_probe` | boolean | Optional | The receiver answers a small probe during a host command. |
 | `connection_probe` | boolean | Optional | Answers a liveness probe without polling a host. |
 | `dashboard_resync` | boolean | Optional | Accepts `refresh_dashboard` on this connection. |
 | `history_only` | boolean | Optional | Accepts `read_history` with the generation supplied by a live window. |
@@ -1326,8 +1327,12 @@ when the pane maps to a remote or `host` is `"local"`.
 Only when the current handshake advertises `connection_probe: true`, a client
 can send `{"type":"connection_probe"}` on a quiet connection. The relay
 answers only that socket with `{"type":"connection_alive"}`. The probe uses
-the host request rate limit but does no host work and wakes no poll. An
-earlier command on that socket can delay the answer. Any inbound traffic
+the host request rate limit but does no host work and wakes no poll. With
+`priority_probe: true`, the receiver can answer a probe during a slow host
+command. Send the compact form above, at most 256 bytes without a request ID.
+Ordinary commands remain ordered. Read-ahead stops after eight queued messages
+to bound memory, so a saturated socket may delay a reply. Without the priority
+flag the probe is serialized behind earlier commands. Any inbound traffic
 demonstrates liveness. A probe answer never acknowledges a command or
 confirms dashboard, pane or transcript freshness.
 

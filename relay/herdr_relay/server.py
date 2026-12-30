@@ -178,6 +178,38 @@ def _prompt_refusal(request_id, herdr_code):
     return protocol.command_error(request_id, "HERDR_FAILED", "Herdr did not submit the prompt")
 
 
+async def _receive_requests(ws, inbox, limits, ip, device):
+    """Respond to liveness checks even while the command worker awaits a host.
+
+    All other messages still have one ordered consumer. Bound read-ahead so a
+    client cannot allocate an unbounded queue while a host is unresponsive.
+    """
+    try:
+        async for raw in ws:
+            # Keep large queued commands in their original wire representation.
+            # Only small frames can take the fast path.
+            if len(raw) <= 256:
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "connection_probe" and "request_id" not in msg:
+                    if limits.allows("connection_probe"):
+                        await ws.send(json.dumps(protocol.connection_alive()))
+                    else:
+                        audit("rate_limited", ip, device, "", "type=connection_probe")
+                        await ws.send(json.dumps(ratelimit.rejection("connection_probe", None)))
+                    continue
+            await inbox.put(raw)
+    except Exception as error:
+        await inbox.put(error)
+    else:
+        await inbox.put(_END)
+
+
+_END = object()
+
+
 async def handle_client(ws):
     remote_addr = getattr(ws, "remote_address", None)
     ip = remote_addr[0] if remote_addr else "unknown"
@@ -209,6 +241,7 @@ async def handle_client(ws):
     # Per connection, and local for the same reason `request_results` is: the
     # buckets die with the socket, so there is nothing to evict in the finally.
     limits = ratelimit.ConnectionLimits()
+    receiver = None
     try:
         # Handshake before registering, so the ordering this frame exists to
         # guarantee is a property of this function rather than of the library.
@@ -226,7 +259,16 @@ async def handle_client(ws):
         # A client that just connected wants a current snapshot, not whatever
         # the backoff was in the middle of waiting out (#19).
         transport.wake_poll_loop()
-        async for raw in ws:
+        inbox = asyncio.Queue(maxsize=8)
+        receiver = asyncio.create_task(_receive_requests(ws, inbox, limits, ip, device))
+        while True:
+            raw = await inbox.get()
+            if isinstance(raw, Exception):
+                raise raw
+            # The close handshake can finish while a host call is pending.
+            # Drain frames received before EOF, including a queued Enter.
+            if raw is _END:
+                break
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
@@ -257,7 +299,7 @@ async def handle_client(ws):
                 audit("rate_limited", ip, device, pane_id, f"type={msg_type}")
                 await ws.send(json.dumps(ratelimit.rejection(msg_type, request_id)))
             elif msg_type == "connection_probe":
-                # Never wait for host discovery, re-read a pane or echo client data.
+                # Larger or ID-bearing legacy probes retain normal ordering.
                 await ws.send(json.dumps(protocol.connection_alive()))
             elif msg_type in ("refresh_dashboard", "read_history"):
                 if not isinstance(request_id, str) or not projects.REQUEST_ID_RE.fullmatch(request_id):
@@ -744,6 +786,9 @@ async def handle_client(ws):
     except (ConnectionClosedError, ConnectionClosedOK):
         pass
     finally:
+        if receiver is not None:
+            receiver.cancel()
+            await asyncio.gather(receiver, return_exceptions=True)
         duration = int(time.monotonic() - connected_at)
         log.info("Client disconnected: ip=%s device=%s duration=%ds", ip, device, duration)
         state.clients.discard(ws)

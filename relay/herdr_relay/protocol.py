@@ -79,6 +79,7 @@ def server_info():
         "history_only": True,
         "dashboard_resync": True,
         "connection_probe": True,
+        "priority_probe": True,
     }
 
 
