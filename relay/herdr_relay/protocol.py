@@ -78,7 +78,12 @@ def server_info():
         "acknowledged_input": True,
         "history_only": True,
         "dashboard_resync": True,
+        "connection_probe": True,
     }
+
+
+def connection_alive():
+    return {"type": "connection_alive"}
 
 
 def public_agents(agents):

@@ -84,6 +84,14 @@ class NetworkReadsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("request_id", observer.sent[1])
         self.assertNotIn("request_id", ws.sent[2])
 
+    async def test_probe_does_not_trigger_discovery_or_echo_untrusted_data(self):
+        ws = Socket([{"type": "connection_probe", "extra": "ignored"}])
+        with patch.object(transport, "wake_poll_loop") as wake:
+            await server.handle_client(ws)
+            self.assertEqual(wake.call_count, 1)
+        self.assertTrue(ws.sent[0]["connection_probe"])
+        self.assertEqual(ws.sent[1:], [{"type": "connection_alive"}])
+
     async def test_refresh_disconnect_releases_request(self):
         ws = Socket([{"type": "refresh_dashboard", "request_id": "dash"}])
         with patch.object(transport, "wake_poll_loop") as wake:

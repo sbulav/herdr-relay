@@ -13,7 +13,7 @@ import signal
 import subprocess
 import time
 
-from . import config, hosts, panes, protocol
+from . import config, hosts, panes, protocol, state
 from .transcripts import refs
 
 
@@ -675,8 +675,56 @@ def _probe_result(value, active_agent_count):
     }
 
 
+async def _check_offline_host(key, timeout):
+    """Probe only SSH. A successful probe schedules a full, current snapshot."""
+    host_id, remote = key
+    reachable = False
+    try:
+        reachable = await asyncio.to_thread(
+            run_ssh_checked, remote, "true", host_id=host_id, timeout=timeout,
+        )
+    except Exception:
+        config.log.warning("Background SSH check failed for host %s", host_id)
+    finally:
+        # A pushed pane can force full discovery while this check is running.
+        # Its result supersedes ours, even if it also found the host offline.
+        if state.offline_checks.get(key) is asyncio.current_task():
+            if reachable:
+                del state.offline_checks[key]
+                state.poll_wakeup.set()
+            else:
+                state.offline_checks[key] = None
+
+
 async def get_all_agents():
-    return await gather_host_agents(configured_host_records())
+    """Never make healthy hosts wait for a repeat SSH timeout on a sleeping host."""
+    records = configured_host_records()
+    active = {host_id for host_id, _ in state.known_pane_keys}
+    full = []
+    for host in records:
+        host_id = host["id"]
+        key = host_id, hosts.ssh_target(host)
+        if key not in state.offline_checks or host_id in active:
+            state.offline_checks.pop(key, None)
+            full.append(host)
+        elif state.offline_checks[key] is None:
+            state.offline_checks[key] = asyncio.create_task(
+                _check_offline_host(key, min(6, host["readiness_timeout_seconds"]))
+            )
+
+    agents, observed = await gather_host_agents(full)
+    by_id = {row["host_id"]: row for row in observed}
+    for host in full:
+        host_id = host["id"]
+        target = hosts.ssh_target(host)
+        if target and not by_id[host_id]["ssh_reachable"]:
+            state.offline_checks[host_id, target] = None
+
+    # Only a previously confirmed empty, unreachable host is carried forward.
+    # No pane, routing information or ready state ever comes from a cache.
+    return agents, [
+        by_id.get(host["id"]) or hosts.public_host(host, {}) for host in records
+    ]
 
 
 async def gather_host_agents(records):

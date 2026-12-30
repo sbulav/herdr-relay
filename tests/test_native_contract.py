@@ -47,6 +47,10 @@ class NativeContractTests(unittest.TestCase):
             self.assert_contract("pane_history", blocks.history_response(msg))
             self.assert_contract("command_error_invalid_cursor", blocks.history_response({**msg, "before": "missing"}))
 
+    def test_connection_probe(self):
+        self.assert_contract("connection_probe", {"type": "connection_probe"})
+        self.assert_contract("connection_alive", herdr_relay.protocol.connection_alive())
+
     def test_dashboard_resync(self):
         class Socket:
             async def send(self, raw):

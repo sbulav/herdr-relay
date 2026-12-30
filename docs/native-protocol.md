@@ -90,7 +90,7 @@ because the cost differs.
 | Tier | Commands | Default burst | Default sustained |
 | --- | --- | --- | --- |
 | Terminal input | `respond`, `respond_dialog`, `send_keys`, `send_text`, `send_prompt` | 10 | 2/s |
-| Host reads and writes | `refresh_dashboard`, `read_history`, `read_pane`, `subscribe_pane`, `catalog_refresh`, `create_tab`, `start_session`, `cancel_start`, `terminate_session`, `wake_host`, `shutdown_host`, and every `project_*` command | 30 | 10/s |
+| Host reads and writes | `connection_probe`, `refresh_dashboard`, `read_history`, `read_pane`, `subscribe_pane`, `catalog_refresh`, `create_tab`, `start_session`, `cancel_start`, `terminate_session`, `wake_host`, `shutdown_host`, and every `project_*` command | 30 | 10/s |
 
 `agent_event`, `unsubscribe_pane`, `push_subscribe`, and `push_unsubscribe` are
 not metered: none of them reaches a host. Replaying a `request_id` the relay
@@ -129,6 +129,7 @@ to one poll interval for the first `agents` broadcast.
 | `min_client` | integer | Required | Oldest client protocol revision this relay works with. |
 | `durable_start` | boolean | Required | Whether durable project starts, cancellation, recovery, and retry lineage are supported. |
 | `max_prompt_chars` | integer | Optional | Longest `send_prompt.text` this relay accepts, in characters. Absent from relays before 0.8.8. |
+| `connection_probe` | boolean | Optional | Answers a liveness probe without polling a host. |
 | `dashboard_resync` | boolean | Optional | Accepts `refresh_dashboard` on this connection. |
 | `history_only` | boolean | Optional | Accepts `read_history` with the generation supplied by a live window. |
 | `acknowledged_input` | boolean | Optional | Whether `send_keys` and `send_text` answer a `request_id` with `command_ack` or `command_error`. Absent from relays before 0.8.9. |
@@ -1320,6 +1321,16 @@ when the pane maps to a remote or `host` is `"local"`.
 }
 ```
 
+### `connection_probe` and `connection_alive`
+
+Only when the current handshake advertises `connection_probe: true`, a client
+can send `{"type":"connection_probe"}` on a quiet connection. The relay
+answers only that socket with `{"type":"connection_alive"}`. The probe uses
+the host request rate limit but does no host work and wakes no poll. An
+earlier command on that socket can delay the answer. Any inbound traffic
+demonstrates liveness. A probe answer never acknowledges a command or
+confirms dashboard, pane or transcript freshness.
+
 ### `refresh_dashboard`
 
 Send only when this socket advertises `dashboard_resync: true`. The client sends
@@ -1328,6 +1339,12 @@ poll loop. The first complete `agents` snapshot from a poll started after the
 request echoes its ID **to that client only**. Another pull supersedes the
 previous one. A poll already in progress, a partial update, and other clients'
 requests cannot confirm this refresh. Empty arrays retain their removal semantics.
+Discovery waits for the first check of each host and for all hosts with
+known panes. After SSH reports a host unreachable, polls retain its empty
+offline entry while one background SSH check runs. Success wakes the poll
+loop for fresh discovery before the host or any pane can become actionable.
+A refresh therefore does not guarantee a new SSH attempt for a sleeping host.
+
 The request expires on disconnect. A timeout may lead to one reconnect and
 a fresh snapshot. Never replay a pending write to recover a read.
 
