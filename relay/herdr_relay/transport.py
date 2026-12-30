@@ -175,9 +175,9 @@ async def _poll_once():
         for a in agents
     }
     current_pane_ids = {key[1] for key in current_pane_keys}
+    state.publish_pane_routes(agents)
     state.pane_remote_map.clear()
     state.session_target_map.clear()
-    state.publish_pane_routes(agents)
     state.pane_host_map.clear()
     state.pane_project_map.clear()
     state.pane_workspace_map.clear()
@@ -465,6 +465,7 @@ async def _handle_pushed_event(event):
             return
         remote = state.get(state.pane_remote_map, key)
         if remote or host == "local":
+            route = state.pane_cwd_map.get(key)
             # Same 15s ssh-backed call the poll loop offloads (#26). Handle it
             # in a child task so it cannot delay operation transitions behind it.
             content = await asyncio.to_thread(
@@ -473,6 +474,8 @@ async def _handle_pushed_event(event):
                 remote=remote,
                 host_id=key[0],
             )
+            if not state.route_current(key, route):
+                return
         else:
             content = event.get("prompt", "Agent is blocked")
         # Keep the exact detector result as the typed capability. `frame()`

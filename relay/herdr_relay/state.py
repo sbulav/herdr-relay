@@ -65,7 +65,8 @@ def publish_pane_routes(agents):
         key = pane_key(agent.get("host_id") or agent.get("host"), agent["pane_id"])
         by_pane.setdefault(key[1], set()).add(key[0])
         cwd, harness, remote = agent.get("cwd", ""), agent.get("agent", ""), agent.get("remote")
-        routes[key] = (cwd, harness, remote, counts[remote, cwd, harness] > 1)
+        ambiguous = "_session_ref" not in agent and counts[remote, cwd, harness] > 1
+        routes[key] = (cwd, harness, remote, ambiguous)
         if "_session_ref" in agent:
             refs[key] = agent["_session_ref"]
 
@@ -94,6 +95,10 @@ def discover_pane(key, cwd, harness, remote):
     # A hook cannot establish an exact session or unambiguous directory.
     # Withhold structured output until the next complete poll.
     with _route_lock:
+        # Also retire any sibling relying on a now-ambiguous cwd.
+        for other, route in pane_cwd_map.items():
+            if other not in pane_session_refs and route == (cwd, harness, remote, False):
+                pane_cwd_map[other] = (cwd, harness, remote, True)
         known_pane_keys.add(key)
         pane_hosts.setdefault(key[1], set()).add(key[0])
         pane_cwd_map[key] = (cwd, harness, remote, True)

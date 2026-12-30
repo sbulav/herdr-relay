@@ -310,7 +310,7 @@ def get_agents_from_host(remote=None, host_id=None, host=None, cancel_event=None
             agent = {
                 "pane_id": p["pane_id"],
                 "host_id": host_id,
-                "agent": p.get("agent", ""),
+                "agent": p["agent"] if isinstance(p["agent"], str) else "",
                 "label": p.get("label", ""),
                 "status": p.get("agent_status", "unknown"),
                 "cwd": p.get("cwd", ""),

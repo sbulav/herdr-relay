@@ -143,3 +143,64 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
             await server.handle_client(ws)
         self.assertEqual(ws.sent[-1]["output_blocks"][0]["markdown"], "original")
         self.assertEqual(store.call_count, 1)
+
+    async def test_pushed_sibling_invalidates_unpinned_directory_only(self):
+        del self.rows[2]["agent_session"]
+        await transport._poll_once()
+        key = ("lab", "original")
+        previous = state.pane_cwd_map[key]
+        self.assertEqual(self.read("original"), "recent")
+        state.discover_pane(("lab", "new"), "/lab/solo", "opencode", None)
+        self.assertFalse(state.route_current(key, previous))
+        self.assertIsNone(self.read("original"))
+        self.assertIsNone(self.read("new"))
+
+    async def test_exact_ref_survives_sibling_and_failed_publication(self):
+        key = ("lab", "original")
+        route = state.pane_cwd_map[key]
+        self.rows.append(dict(self.rows[2], pane_id="new", agent_session=None))
+        await transport._poll_once()
+        self.assertTrue(state.route_current(key, route))
+        state.pane_remote_map[key] = "remote"
+        with patch.object(state, "publish_pane_routes", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                await transport._poll_once()
+        self.assertEqual(state.pane_remote_map[key], "remote")
+        self.assertTrue(state.route_current(key, route))
+
+    async def test_non_string_harness_has_no_transcript(self):
+        self.rows.append(dict(self.rows[0], pane_id="bad", agent=["opencode"]))
+        await transport._poll_once()
+        self.assertIsNone(self.read("bad"))
+        self.assertEqual(self.read("first"), "first")
+
+    async def test_pushed_dialog_rejected_after_route_change(self):
+        key = ("lab", "original")
+        state.pane_remote_map[key] = "remote"
+
+        def stale(*args, **kwargs):
+            state.publish_pane_routes([])
+            return "old prompt"
+
+        with patch.object(herdr, "read_dialog", stale):
+            await transport._handle_pushed_event(dict(host_id="lab", pane_id="original", status="blocked"))
+        self.assertNotIn(key, state.pane_dialogs)
+
+    async def test_stale_subscription_cannot_send_blocks(self):
+        class Socket:
+            sent = []
+
+            async def __aiter__(self):
+                yield json.dumps(dict(type="subscribe_pane", pane_id="original", host_id="lab"))
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+        def stale(*args, **kwargs):
+            state.publish_pane_routes([])
+            return [{"markdown": "old transcript"}], 123
+
+        ws = Socket()
+        with patch.object(transcripts.blocks, "pane_blocks", stale):
+            await server.handle_client(ws)
+        self.assertNotIn("pane_content", [frame["type"] for frame in ws.sent])
