@@ -680,9 +680,12 @@ async def _check_offline_host(key, timeout):
     host_id, remote = key
     reachable = False
     try:
-        reachable = await asyncio.to_thread(
-            run_ssh_checked, remote, "true", host_id=host_id, timeout=timeout,
-        )
+        async with state.offline_slots:
+            if state.offline_checks.get(key) is not asyncio.current_task():
+                return
+            reachable = await asyncio.to_thread(
+                run_ssh_checked, remote, "true", host_id=host_id, timeout=timeout,
+            )
     except Exception:
         config.log.warning("Background SSH check failed for host %s", host_id)
     finally:
@@ -709,7 +712,7 @@ async def get_all_agents():
             full.append(host)
         elif state.offline_checks[key] is None:
             state.offline_checks[key] = asyncio.create_task(
-                _check_offline_host(key, min(6, host["readiness_timeout_seconds"]))
+                _check_offline_host(key, host["readiness_timeout_seconds"])
             )
 
     agents, observed = await gather_host_agents(full)

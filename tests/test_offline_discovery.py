@@ -57,11 +57,54 @@ class OfflineDiscoveryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_new_pane_forces_full_discovery_even_during_an_offline_check(self):
         await herdr.get_all_agents()
-        self.ready = True
-        state.known_pane_keys.add(("asleep", "p"))
-        agents, _ = await herdr.get_all_agents()
-        self.assertEqual(len(agents), 2)
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow(*args, **kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            return release.wait(3)
+
+        with patch.object(herdr, "run_ssh_checked", side_effect=slow):
+            try:
+                await herdr.get_all_agents()
+                await asyncio.wait_for(entered.wait(), 1)
+                task = state.offline_checks["asleep", "asleep"]
+                self.ready = True
+                state.known_pane_keys.add(("asleep", "p"))
+                agents, _ = await herdr.get_all_agents()
+                self.assertEqual(len(agents), 2)
+            finally:
+                release.set()
+            await task
         self.assertFalse(state.offline_checks)
+        self.assertFalse(self.wake.is_set())
+
+    async def test_offline_checks_leave_capacity_for_healthy_hosts(self):
+        slots = asyncio.Semaphore(2)
+        with patch.object(state, "offline_slots", slots), patch.object(herdr, "run_ssh_checked", return_value=False) as ssh:
+            async with slots, slots:
+                await herdr.get_all_agents()
+                agents, _ = await asyncio.wait_for(herdr.get_all_agents(), 1)
+                self.assertEqual(len(agents), 1)
+                ssh.assert_not_called()
+            await state.offline_checks["asleep", "asleep"]
+            ssh.assert_called_once()
+
+    async def test_slow_login_keeps_its_budget_and_background_checks_rearm(self):
+        await herdr.get_all_agents()
+        key = ("asleep", "asleep")
+        with patch.object(herdr, "run_ssh_checked", side_effect=[False, OSError(), True]) as ssh:
+            for _ in range(3):
+                await herdr.get_all_agents()
+                await asyncio.sleep(0)
+                task = state.offline_checks.get(key)
+                if task:
+                    await task
+                self.assertEqual(ssh.call_args.kwargs["timeout"], 30)
+            self.assertEqual(ssh.call_count, 3)
+        self.assertTrue(self.wake.is_set())
+        self.assertNotIn(key, state.offline_checks)
 
     async def test_reachable_host_without_herdr_is_never_skipped(self):
         with patch.object(herdr, "get_agents_from_host", return_value=([], {"ssh_reachable": True})) as poll:

@@ -33,6 +33,7 @@ known_panes = set()    # legacy pane-id index; authoritative keys live in known_
 known_pane_keys = set()
 # Only confirmed SSH failures. None means eligible for another background check.
 offline_checks = {}  # (host_id, target) -> Task or None, owned by the poll loop
+offline_slots = asyncio.Semaphore(2)  # Leave workers for active discovery and reads.
 pane_hosts = {}        # pane_id -> set of host IDs currently exposing it
 pane_response_options = {}
 # The current relay-owned blocked dialog per pane. Counters intentionally remain
