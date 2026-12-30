@@ -47,6 +47,10 @@ def _read_transcript(info, ref, block_limit, max_bytes):
             return None, None, None
         blocks = claude.cached_transcript_to_blocks(path, body, limit=block_limit)
         return blocks, hash((path, len(body), hash(body))), {"source": path, "truncated": len(body) >= int(max_bytes or config.TRANSCRIPT_MAX_BYTES)}
+    if agent == "opencode" and not usable_ref:
+        # Omitting output_blocks leaves the client's previous transcript intact.
+        # Give an empty window a stable signature so it is only pushed once.
+        return [], "opencode-unbound", None
     if not usable_ref or agent not in ("codex", "opencode"):
         return None, None, None
     if agent == "codex":

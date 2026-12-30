@@ -38,7 +38,9 @@ def read_session(db, session_id, limit, result_limit=4000):
         "SELECT id, time_updated FROM " + session_table + " WHERE id = ?", (session_id,)
     ).fetchone()
     if not session:
-        return None
+        # The pane can switch IDs before the store has written the new row.
+        # Distinguish a confirmed absence from a failed database or SSH read.
+        return {"session_id": session_id, "updated": None, "rows": []}
     session_id, updated = session
 
     def decode(value):

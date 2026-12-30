@@ -155,15 +155,15 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.rows[2] = dict(pane_id="new", agent="opencode", cwd="/lab/solo", agent_status="idle")
         await transport._poll_once()
         blocks, signature = transcripts.blocks.pane_blocks("new", host_id="lab")
-        self.assertEqual(len(blocks or []), 0)
-        self.assertIsNone(signature)
+        self.assertEqual(blocks, [])
+        self.assertIsNotNone(signature)
         page, _, meta = transcripts.blocks.pane_block_page("new", host_id="lab")
-        self.assertIsNone(page)
+        self.assertEqual(page, [])
         self.assertEqual(meta["total"], 0)
 
         self.rows[2]["agent_session"] = dict(kind="id", value="fresh")
         await transport._poll_once()
-        self.assertIsNone(self.read("new"))  # The store may lag the snapshot.
+        self.assertEqual(transcripts.blocks.pane_blocks("new", host_id="lab")[0], [])
         self.db.execute("INSERT INTO session_v2 VALUES ('fresh', '/lab/solo', NULL, 5)")
         self.db.execute(
             "INSERT INTO session_message VALUES ('mnew', 'fresh', 'user', 1, ?, 1)",
@@ -196,8 +196,27 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
             await server.handle_client(ws)
         store.assert_not_called()
         frames = [frame for frame in ws.sent if frame["type"] == "pane_content"]
-        self.assertEqual([frame.get("content") for frame in frames], ["terminal"])
-        self.assertNotIn("output_blocks", frames[0])
+        self.assertEqual([frame.get("content") for frame in frames], [None, "terminal"])
+        self.assertEqual([frame["output_blocks"] for frame in frames], [[], []])
+
+    async def test_opencode_subscription_clears_once_and_resumes_after_id_change(self):
+        class Socket:
+            windows = []
+
+            async def send(self, raw):
+                frame = json.loads(raw)
+                if frame["type"] == "pane_content":
+                    self.windows.append([block["markdown"] for block in frame["output_blocks"]])
+
+        ws = Socket()
+        state.subscriptions[ws] = ("lab", "original")
+        await transport._poll_once()
+        del self.rows[2]["agent_session"]
+        await transport._poll_once()
+        await transport._poll_once()
+        self.rows[2]["agent_session"] = dict(kind="id", value="recent")
+        await transport._poll_once()
+        self.assertEqual(ws.windows, [["original"], [], ["recent"]])
 
     async def unpinned_claude(self):
         self.rows[2]["agent"] = "claude"
