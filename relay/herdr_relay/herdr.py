@@ -13,7 +13,7 @@ import signal
 import subprocess
 import time
 
-from . import config, hosts, panes, protocol, state
+from . import config, hosts, panes, protocol
 from .transcripts import refs
 
 
@@ -305,18 +305,6 @@ def get_agents_from_host(remote=None, host_id=None, host=None, cancel_event=None
             # produced names no pane, so the row goes, not just the field.
             if protocol.herdr_id(p.get("pane_id"), "pane_id") is None:
                 continue
-            # A pane can relaunch under another harness, or stop reporting a
-            # session altogether. Do not let a previous poll's ref survive
-            # either transition when this helper is called directly.
-            pane_key = state.pane_key(host_id, p["pane_id"])
-            state.pane_session_refs.pop(pane_key, None)
-            raw_ref = p.get("agent_session")
-            ref = refs.from_pane(p.get("agent"), raw_ref)
-            if raw_ref is not None:
-                # Preserve the distinction between an omitted ref (where an
-                # unambiguous cwd fallback is safe) and an invalid supplied
-                # ref (which must never silently select another transcript).
-                state.pane_session_refs[pane_key] = ref
             workspace_id = protocol.public_identifier(p.get("workspace_id"), "workspace_id")
             tab_id = protocol.public_identifier(p.get("tab_id"), "tab_id")
             agent = {
@@ -330,6 +318,10 @@ def get_agents_from_host(remote=None, host_id=None, host=None, cancel_event=None
                 "host": host_label,
                 "remote": remote,
             }
+            # Discovery runs off-loop, including outside a poll. Only a validated
+            # whole poll may publish these private, harness-bound references.
+            if p.get("agent_session") is not None:
+                agent["_session_ref"] = refs.from_pane(p["agent"], p["agent_session"])
             if isinstance(workspace_id, str) and workspace_id:
                 agent["workspace_id"] = workspace_id
                 workspace_name = workspace_names.get(workspace_id)

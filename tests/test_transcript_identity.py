@@ -1,0 +1,145 @@
+"""Poll and read the same pane concurrently, using an isolated OpenCode store."""
+import asyncio
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from relay.herdr_relay import config, herdr, server, state, transcripts, transport
+
+
+class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(directory, "store.db")
+        self.enterContext(patch.object(config, "OPENCODE_DB", path))
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE session_v2(id TEXT, directory TEXT, parent_id TEXT, time_updated INT);
+            CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, time_created INT, data TEXT, seq INT);
+        """)
+        self.rows = []
+        for i, session in enumerate(["first", "second", "original", "recent"]):
+            folder = "/lab/shared" if i < 2 else "/lab/solo"
+            db.execute("INSERT INTO session_v2 VALUES (?, ?, NULL, ?)", (session, folder, i+1))
+            data = json.dumps({"content": [{"type": "text", "text": session}]})
+            db.execute("INSERT INTO session_message VALUES (?, ?, 'assistant', 1, ?, 1)", ("m"+session, session, data))
+            if session != "recent":
+                self.rows.append(dict(pane_id=session, cwd=folder, agent="opencode", agent_status="idle",
+                                      agent_session=dict(kind="id", value=session)))
+        db.commit()
+        for name, value in vars(state).copy().items():
+            if isinstance(value, (dict, set)) and not name.startswith("_"):
+                self.enterContext(patch.object(state, name, type(value)()))
+        self.enterContext(patch.object(herdr, "configured_host_records", return_value=[
+            dict(id="lab", display_name="Lab", power={}, ssh={}, herdr={}, readiness_timeout_seconds=10),
+        ]))
+        self.enterContext(patch.object(herdr, "run_herdr_checked", side_effect=self.snapshot))
+        await transport._poll_once()
+
+    def snapshot(self, *args, **kwargs):
+        return True, json.dumps({"result": {"snapshot": {"panes": self.rows}}})
+
+    def read(self, pane):
+        blocks, _ = transcripts.blocks.pane_blocks(pane, host_id="lab")
+        return blocks[0]["markdown"] if blocks else None
+
+    async def test_poll_in_progress_and_failed_poll_keep_the_previous_routes(self):
+        waiting = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def hold():
+            waiting.set()
+            await resume.wait()
+            raise TimeoutError
+
+        async def read_all():
+            return [await asyncio.to_thread(self.read, p) for p in ("first", "second", "original")]
+
+        expected = ["first", "second", "original"]
+        self.assertEqual(await read_all(), expected)
+        with patch.object(herdr, "get_all_agents", hold):
+            poll = asyncio.create_task(transport._poll_once())
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            during = await read_all()
+            resume.set()
+            with self.assertRaises(TimeoutError):
+                await poll
+        self.assertEqual(during, expected)
+        self.assertEqual(await read_all(), expected)
+
+    async def test_rejected_duplicate_keeps_exact_session(self):
+        self.rows.append(self.rows[0])
+        await transport._poll_once()
+        self.assertEqual(self.read("original"), "original")
+
+    async def test_invalid_ref_cannot_use_directory_fallback(self):
+        self.rows[2]["agent_session"]["value"] = "../bad"
+        await transport._poll_once()
+        self.assertIsNone(self.read("original"))
+
+    async def test_same_id_replaced_while_raw_read_is_in_flight(self):
+        import threading
+
+        started, resume = threading.Event(), threading.Event()
+
+        def wait_for_poll(*args, **kwargs):
+            started.set()
+            resume.wait(4)
+            return "old pane"
+
+        class Socket:
+            sent = []
+
+            async def __aiter__(self):
+                yield json.dumps(dict(type="read_pane", pane_id="original", host_id="lab"))
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+        ws = Socket()
+        with patch.object(herdr, "read_pane", wait_for_poll):
+            task = asyncio.create_task(server.handle_client(ws))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.rows[2]["agent_session"]["value"] = "recent"
+                await transport._poll_once()
+            finally:
+                resume.set()
+                await task
+        self.assertEqual(self.read("original"), "recent")
+        self.assertNotIn("pane_content", [frame["type"] for frame in ws.sent])
+        self.assertNotIn("_session_ref", json.dumps(ws.sent))
+
+    async def test_reuse_during_store_lookup_discards_even_identical_route(self):
+        original = transcripts.opencode.read_opencode
+
+        def replace_then_read(*args, **kwargs):
+            state.publish_pane_routes([])
+            state.publish_pane_routes(agents)
+            return original(*args, **kwargs)
+
+        agents, _ = await herdr.get_all_agents()
+        with patch.object(transcripts.opencode, "read_opencode", replace_then_read):
+            self.assertIsNone(self.read("original"))
+        self.assertEqual(self.read("original"), "original")
+
+    async def test_paged_read_uses_one_store_snapshot(self):
+        class Socket:
+            sent = []
+
+            async def __aiter__(self):
+                yield json.dumps(dict(type="read_pane", pane_id="original", host_id="lab", block_limit=8))
+
+            async def send(self, raw):
+                self.sent.append(json.loads(raw))
+
+        ws = Socket()
+        with (patch.object(herdr, "read_pane", return_value="raw"),
+              patch.object(transcripts.opencode, "read_opencode", wraps=transcripts.opencode.read_opencode) as store):
+            await server.handle_client(ws)
+        self.assertEqual(ws.sent[-1]["output_blocks"][0]["markdown"], "original")
+        self.assertEqual(store.call_count, 1)

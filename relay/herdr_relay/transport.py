@@ -158,18 +158,15 @@ async def _refresh_woken_catalog(host_id):
 
 
 async def _poll_once():
-    state.pane_session_refs.clear()  # Host threads populate refs while herdr.get_all_agents() awaits.
     agents, hosts = await herdr.get_all_agents()
     seen_keys = set()
     for agent in agents:
         if not isinstance(agent, dict) or not isinstance(agent.get("pane_id"), str):
             log.warning("Rejecting malformed pane observation atomically")
-            state.pane_session_refs.clear()
             return
         key = state.pane_key(agent.get("host_id") or agent.get("host", "local"), agent["pane_id"])
         if key in seen_keys:
             log.warning("Rejecting duplicate pane observation atomically for host=%s pane=%s", key[0], key[1])
-            state.pane_session_refs.clear()
             return
         seen_keys.add(key)
     changed = False
@@ -180,7 +177,7 @@ async def _poll_once():
     current_pane_ids = {key[1] for key in current_pane_keys}
     state.pane_remote_map.clear()
     state.session_target_map.clear()
-    state.pane_cwd_map.clear()
+    state.publish_pane_routes(agents)
     state.pane_host_map.clear()
     state.pane_project_map.clear()
     state.pane_workspace_map.clear()
@@ -188,27 +185,13 @@ async def _poll_once():
     state.pane_activity_titles.clear()
     state.pane_statuses.clear()
     state.known_panes.clear()
-    state.known_pane_keys.clear()
-    state.pane_hosts.clear()
     state.known_panes.update(current_pane_ids)
-    agent_cwd_counts = {}
-    for a in agents:
-        if a.get("agent") in ("claude", "opencode") and a.get("cwd"):
-            cwd_key = (a.get("remote"), a["cwd"], a["agent"])
-            agent_cwd_counts[cwd_key] = agent_cwd_counts.get(cwd_key, 0) + 1
     for a in agents:
         pid = a["pane_id"]
         host_id = a.get("host_id") or a.get("host", "local")
         key = state.pane_key(host_id, pid)
-        state.known_pane_keys.add(key)
-        state.pane_hosts.setdefault(pid, set()).add(host_id)
         state.pane_remote_map[key] = a.get("remote")
         state.session_target_map[protocol.session_id(host_id, pid)] = (host_id, pid, a.get("remote"))
-        cwd_key = (a.get("remote"), a.get("cwd", ""), a.get("agent", ""))
-        state.pane_cwd_map[key] = (
-            a.get("cwd", ""), a.get("agent", ""), a.get("remote"),
-            agent_cwd_counts.get(cwd_key, 0) > 1,
-        )
         state.pane_host_map[key] = host_id
         state.pane_project_map[key] = a.get("project", "")
         status = a["status"]
@@ -367,6 +350,7 @@ async def _poll_once():
         key: [ws for ws, subscribed_key in list(state.subscriptions.items()) if subscribed_key == key]
         for key in set(state.subscriptions.values()) if key in current_pane_keys
     }
+    routes = {key: state.pane_cwd_map.get(key) for key in watchers}
     pane_results = await asyncio.gather(
         *(asyncio.to_thread(transcripts.blocks.pane_blocks, key[1], host_id=key[0]) for key in watchers),
         return_exceptions=True,
@@ -382,6 +366,8 @@ async def _poll_once():
         protocol.add_pane_metadata(frame, pid, key[0])
         payload = json.dumps(frame)
         for ws in watchers[key]:
+            if state.subscriptions.get(ws) != key or not state.route_current(key, routes[key]):
+                continue
             stream_key = (id(ws), key[0], key[1])
             if state.stream_sigs.get(stream_key) == sig:
                 continue
@@ -413,9 +399,8 @@ def _discover_pushed_pane(event, host_id, pane_id):
         return key
     key = state.pane_key(host_id, pane_id)
     state.known_panes.add(pane_id)
-    state.known_pane_keys.add(key)
-    state.pane_hosts.setdefault(pane_id, set()).add(host_id)
     remote = hosts.ssh_target(configured)
+    state.discover_pane(key, event.get("cwd", ""), event.get("agent", ""), remote)
     state.pane_remote_map[key] = remote
     state.pane_host_map[key] = host_id
     state.pane_project_map[key] = event.get("project", "")
@@ -430,9 +415,6 @@ def _discover_pushed_pane(event, host_id, pane_id):
     title = protocol.public_text(event.get("activity_title"), protocol.ACTIVITY_TITLE_MAX_CHARS)
     if title and event.get("status") == "working":
         state.pane_activity_titles[key] = title
-    state.pane_cwd_map[key] = (
-        event.get("cwd", ""), event.get("agent", ""), remote, False,
-    )
     return key
 
 

@@ -85,9 +85,8 @@ class HerdrSnapshotTests(unittest.TestCase):
 
     def poll_panes(self, panes):
         body = {"result": {"type": "session_snapshot", "snapshot": {"panes": panes}}}
-        with patch.dict(herdr_relay.state.pane_session_refs, {}, clear=True):
-            agents, probe, _calls, _log = self.poll({("api", "snapshot"): (True, json.dumps(body))})
-            refs = dict(herdr_relay.state.pane_session_refs)
+        agents, probe, _calls, _log = self.poll({("api", "snapshot"): (True, json.dumps(body))})
+        refs = {(a["host_id"], a["pane_id"]): a["_session_ref"] for a in agents if "_session_ref" in a}
         self.assertTrue(probe["herdr_ready"])
         return agents, refs
 

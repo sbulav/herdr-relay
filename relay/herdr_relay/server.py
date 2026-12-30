@@ -479,52 +479,52 @@ async def handle_client(ws):
                 # exiting 0, which would reach the client as pane content.
                 lines = herdr._read_pane_lines(msg.get("lines"))
                 remote = state.get(state.pane_remote_map, pane_key)
+                route = state.pane_cwd_map.get(pane_key)
                 content = await asyncio.to_thread(
-                    herdr.read_pane,
-                    pane_id,
-                    remote=remote,
-                    lines=lines,
-                    source=source,
-                    host_id=pane_key[0],
+                    herdr.read_pane, pane_id, remote=remote, lines=lines, source=source, host_id=pane_key[0],
                 )
+                if not state.route_current(pane_key, route):
+                    await ws.send(json.dumps(protocol.error("pane changed during read")))
+                    continue
                 payload = {"type": "pane_content", "pane_id": pane_id, "host_id": pane_key[0], "content": content}
                 protocol.add_pane_metadata(payload, pane_id, pane_key[0])
-                # Include structured blocks on demand without changing which pane
-                # this client explicitly subscribed to for live updates.
+                # Read either the page or the live tail once. A page is not
+                # evidence that this subscriber has received the current tail.
+                paged = any(key in msg for key in ("before", "block_limit", "max_bytes"))
+                if paged:
+                    before = msg.get("before")
+                    if before is not None and not isinstance(before, str):
+                        await ws.send(json.dumps(protocol.error("invalid transcript cursor")))
+                        continue
+                    try:
+                        block_limit = int(msg.get("block_limit", config.TRANSCRIPT_BLOCK_LIMIT))
+                        max_bytes = int(msg.get("max_bytes", config.TRANSCRIPT_PAGE_MAX_BYTES))
+                    except (TypeError, ValueError, OverflowError):
+                        await ws.send(json.dumps(protocol.error("invalid transcript page limits")))
+                        continue
                 try:
-                    blocks, sig = await asyncio.to_thread(transcripts.blocks.pane_blocks, pane_id, host_id=pane_key[0])
-                except Exception:
-                    blocks, sig = None, None
-                if blocks is not None:
-                    if any(key in msg for key in ("before", "block_limit", "max_bytes")):
-                        before = msg.get("before")
-                        if before is not None and not isinstance(before, str):
-                            await ws.send(json.dumps(protocol.error("invalid transcript cursor")))
-                            continue
-                        try:
-                            block_limit = int(msg.get("block_limit", config.TRANSCRIPT_BLOCK_LIMIT))
-                            max_bytes = int(msg.get("max_bytes", config.TRANSCRIPT_PAGE_MAX_BYTES))
-                        except (TypeError, ValueError):
-                            await ws.send(json.dumps(protocol.error("invalid transcript page limits")))
-                            continue
-                        page, _page_sig, page_meta = await asyncio.to_thread(
-                            transcripts.blocks.pane_block_page,
-                            pane_id,
-                            limit=block_limit,
-                            before=before,
-                            max_bytes=max_bytes,
-                            host_id=pane_key[0],
+                    if paged:
+                        blocks, _, page_meta = await asyncio.to_thread(
+                            transcripts.blocks.pane_block_page, pane_id, limit=block_limit, before=before,
+                            max_bytes=max_bytes, host_id=pane_key[0],
                         )
-                        payload["output_blocks"] = page or []
+                    else:
+                        blocks, sig = await asyncio.to_thread(transcripts.blocks.pane_blocks, pane_id, host_id=pane_key[0])
+                except Exception:
+                    blocks = None
+                if not state.route_current(pane_key, route):
+                    await ws.send(json.dumps(protocol.error("pane changed during read")))
+                    continue
+                if blocks is not None:
+                    payload["output_blocks"] = blocks
+                    if paged:
                         payload["output_total"] = page_meta["total"]
                         payload["output_has_more"] = page_meta["has_more"]
                         if page_meta.get("next_cursor") is not None:
                             payload["output_next_cursor"] = page_meta["next_cursor"]
                         if page_meta.get("truncated"):
                             payload["output_truncated"] = True
-                    else:
-                        payload["output_blocks"] = blocks
-                    if state.subscriptions.get(ws) == pane_key:
+                    elif state.subscriptions.get(ws) == pane_key:
                         state.stream_sigs[(id(ws), pane_key[0], pane_key[1])] = sig
                 await ws.send(json.dumps(payload))
                 current = state.get(state.pane_dialogs, pane_key)
@@ -538,6 +538,8 @@ async def handle_client(ws):
                         herdr.read_dialog, pane_id,
                         remote=state.get(state.pane_remote_map, pane_key), host_id=pane_key[0],
                     )
+                    if not state.route_current(pane_key, route):
+                        continue
                     current = state.get(state.pane_dialogs, pane_key)
                     options = panes.detect_options(question)
                     _cwd, agent, _remote, _ambiguous = state.get(state.pane_cwd_map, pane_key, (
@@ -570,6 +572,7 @@ async def handle_client(ws):
                     await ws.send(json.dumps(protocol.error("host_id required for ambiguous pane_id")))
                 elif pane_key is not None:
                     previous = state.subscriptions.get(ws)
+                    route = state.pane_cwd_map.get(pane_key)
                     state.subscriptions[ws] = pane_key
                     # Someone is now watching this pane live, so the poll loop
                     # returns to its floor without waiting out a backoff (#19).
@@ -580,7 +583,7 @@ async def handle_client(ws):
                         blocks, sig = await asyncio.to_thread(transcripts.blocks.pane_blocks, pane_id, host_id=pane_key[0])
                     except Exception:
                         blocks, sig = None, None
-                    if blocks is not None:
+                    if blocks is not None and state.route_current(pane_key, route):
                         state.stream_sigs[(id(ws), pane_key[0], pane_id)] = sig
                         payload = {"type": "pane_content", "pane_id": pane_id, "host_id": pane_key[0], "output_blocks": blocks}
                         protocol.add_pane_metadata(payload, pane_id, pane_key[0])

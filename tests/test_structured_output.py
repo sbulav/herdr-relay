@@ -1509,6 +1509,7 @@ class StructuredOutputTests(unittest.TestCase):
                 patch.object(herdr_relay.herdr, "run_herdr_checked", return_value=(True, pane_list)),
             ):
                 agents, _online = herdr_relay.herdr.get_agents_from_host()
+                herdr_relay.state.publish_pane_routes(agents)
                 first_blocks, _first_signature = herdr_relay.transcripts.blocks.pane_blocks("first")
                 second_blocks, _second_signature = herdr_relay.transcripts.blocks.pane_blocks("second")
 
@@ -1663,9 +1664,13 @@ class StructuredOutputTests(unittest.TestCase):
                  for pane_id in ("bad-kind", "empty", "invalid-id", "wrong-agent", "null")},
                 clear=True,
             ),
+            patch.object(herdr_relay.state, "known_pane_keys", set()),
+            patch.object(herdr_relay.state, "pane_hosts", {}),
+            patch.object(herdr_relay.state, "pane_cwd_map", {}),
             patch.object(herdr_relay.herdr, "run_herdr_checked", return_value=(True, pane_list)),
         ):
-            herdr_relay.herdr.get_agents_from_host()
+            agents, _ = herdr_relay.herdr.get_agents_from_host()
+            herdr_relay.state.publish_pane_routes(agents)
             self.assertEqual(
                 set(herdr_relay.state.pane_session_refs),
                 {("local", pane_id) for pane_id in
@@ -1717,9 +1722,13 @@ class StructuredOutputTests(unittest.TestCase):
                 }},
                 clear=True,
             ),
+            patch.object(herdr_relay.state, "known_pane_keys", set()),
+            patch.object(herdr_relay.state, "pane_hosts", {}),
+            patch.object(herdr_relay.state, "pane_cwd_map", {}),
             patch.object(herdr_relay.herdr, "run_herdr_checked", return_value=(True, pane_list)),
         ):
-            herdr_relay.herdr.get_agents_from_host()
+            agents, _ = herdr_relay.herdr.get_agents_from_host()
+            herdr_relay.state.publish_pane_routes(agents)
             self.assertNotIn(("local", pane_id), herdr_relay.state.pane_session_refs)
 
     def test_claude_ref_must_match_pane_agent(self):
