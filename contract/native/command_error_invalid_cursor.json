@@ -1,0 +1,6 @@
+{
+  "code": "INVALID_CURSOR",
+  "message": "Transcript changed. Refresh the pane.",
+  "request_id": "history-1",
+  "type": "command_error"
+}

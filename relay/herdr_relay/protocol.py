@@ -76,6 +76,8 @@ def server_info():
         "durable_start": True,
         "max_prompt_chars": config.MAX_PROMPT_CHARS,
         "acknowledged_input": True,
+        "history_only": True,
+        "dashboard_resync": True,
     }
 
 

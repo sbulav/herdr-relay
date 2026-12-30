@@ -90,7 +90,7 @@ because the cost differs.
 | Tier | Commands | Default burst | Default sustained |
 | --- | --- | --- | --- |
 | Terminal input | `respond`, `respond_dialog`, `send_keys`, `send_text`, `send_prompt` | 10 | 2/s |
-| Host reads and writes | `read_pane`, `subscribe_pane`, `catalog_refresh`, `create_tab`, `start_session`, `cancel_start`, `terminate_session`, `wake_host`, `shutdown_host`, and every `project_*` command | 30 | 10/s |
+| Host reads and writes | `refresh_dashboard`, `read_history`, `read_pane`, `subscribe_pane`, `catalog_refresh`, `create_tab`, `start_session`, `cancel_start`, `terminate_session`, `wake_host`, `shutdown_host`, and every `project_*` command | 30 | 10/s |
 
 `agent_event`, `unsubscribe_pane`, `push_subscribe`, and `push_unsubscribe` are
 not metered: none of them reaches a host. Replaying a `request_id` the relay
@@ -129,6 +129,8 @@ to one poll interval for the first `agents` broadcast.
 | `min_client` | integer | Required | Oldest client protocol revision this relay works with. |
 | `durable_start` | boolean | Required | Whether durable project starts, cancellation, recovery, and retry lineage are supported. |
 | `max_prompt_chars` | integer | Optional | Longest `send_prompt.text` this relay accepts, in characters. Absent from relays before 0.8.8. |
+| `dashboard_resync` | boolean | Optional | Accepts `refresh_dashboard` on this connection. |
+| `history_only` | boolean | Optional | Accepts `read_history` with the generation supplied by a live window. |
 | `acknowledged_input` | boolean | Optional | Whether `send_keys` and `send_text` answer a `request_id` with `command_ack` or `command_error`. Absent from relays before 0.8.9. |
 
 ```json
@@ -626,6 +628,8 @@ subscription updates contain `output_blocks` without `content`.
 | `type` | string | Required | Always `"pane_content"`. |
 | `pane_id` | string | Required | Pane whose content is represented within `host_id`. |
 | `host_id` | string | Required | Configured host identity used with `pane_id`. |
+| `host_read_ms` | integer | Optional | Wall duration in milliseconds of the terminal read, including worker scheduling. |
+| `source_generation` | string | Optional | Opaque token for the source and first block of a nonempty live window. |
 | `content` | string | `read_pane` responses only | Output of `herdr pane read`. |
 | `output_blocks` | array of output block objects | Optional | At most the requested bounded page of structured Claude, Codex or OpenCode transcript blocks. |
 | `output_total` | integer | Optional | Number of parsed blocks available to the current bounded history window. |
@@ -688,7 +692,10 @@ Codex and OpenCode require an exact session ID. A new OpenCode pane can send
 terminal content before its first prompt. An absent or invalid OpenCode ID,
 a confirmed missing session row or a session without messages produces
 `output_blocks: []`. Clients should clear the previous live window and show
-terminal content. A failed store read omits the field and preserves the window.
+terminal content. On an unchanged route, a failed store read omits the field and preserves
+the window. When the same socket last received nonempty OpenCode blocks on a
+superseded route, a failed live lookup sends an empty window once to clear
+that display. This applies to live reads and subscriptions, never to older pages.
 Existing subscribers receive structured blocks as messages become available.
 Only Claude can use an unambiguous working directory when no reference was supplied.
 
@@ -1313,7 +1320,53 @@ when the pane maps to a remote or `host` is `"local"`.
 }
 ```
 
+### `refresh_dashboard`
+
+Send only when this socket advertises `dashboard_resync: true`. The client sends
+`{"type":"refresh_dashboard","request_id":"dashboard-1"}`. The relay wakes its
+poll loop. The first complete `agents` snapshot from a poll started after the
+request echoes its ID **to that client only**. Another pull supersedes the
+previous one. A poll already in progress, a partial update, and other clients'
+requests cannot confirm this refresh. Empty arrays retain their removal semantics.
+The request expires on disconnect. A timeout may lead to one reconnect and
+a fresh snapshot. Never replay a pending write to recover a read.
+
+### `read_history` and `pane_history`
+
+Use only with `history_only: true` and a matching `source_generation` from the
+current window. Otherwise use legacy `read_pane` paging. Send a unique
+`request_id`, `host_id`, `pane_id`, `before` (the first block ID), the token and
+optional positive integer `block_limit` and `max_bytes`. The token binds the
+host, pane, transcript source and cursor block, so an append can coexist with
+the page. Budget-dependent tool previews do not participate in the anchor.
+If a tail starts with an unpaired result the wider history read keeps that
+result separate from its call at the boundary. It is not a durable history revision or a hash of the whole prefix.
+
+A `pane_history` reply echoes those identities and carries `output_blocks`,
+`output_total`, `output_has_more` and optionally `output_truncated`. When more
+remains, use `output_next_cursor` and `next_source_generation` together for
+the next request. The compact UTF-8 JSON block array, including delimiters, must fit
+the smaller of the requested and configured page budgets. The envelope is extra.
+The relay reads no terminal text or dialog and does not advance live signatures.
+Clients must ignore unsolicited, mismatched and retired pages. A page is never
+evidence of fresh terminal content.
+
+Refusals use `command_error` and the request ID. `INVALID_CURSOR` means the
+source changed or the anchor disappeared or changed. Fetch a fresh live window
+before requesting more. `HISTORY_UNAVAILABLE` means the transcript could not
+be read. `HISTORY_TOO_LARGE` means even one block does not fit. On an
+explicit retry clients may use legacy `read_pane` paging with the same cursor,
+which allows one oversized block. The common
+`INVALID_REQUEST` and `RATE_LIMITED` errors apply as well. See the paired
+`contract/native/read_history.json` and `contract/native/pane_history.json`
+examples.
+
 ### `read_pane`
+
+Cursor and limit syntax is checked even when the pane has no transcript.
+A non-string cursor or a limit that cannot be parsed as an integer returns an
+`error` frame without terminal content. An unknown, well-formed legacy cursor
+returns an empty page.
 
 Requests terminal output and, when available, structured blocks. The relay uses
 the non-invasive `visible` source by default so automatic/mobile polling does

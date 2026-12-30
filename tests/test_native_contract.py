@@ -34,6 +34,36 @@ class NativeContractTests(unittest.TestCase):
         # The first frame on every connection, pinned like any other.
         self.assert_contract("server_info", herdr_relay.protocol.server_info())
 
+    def test_history_only(self):
+        blocks = herdr_relay.transcripts.blocks
+        rows = [{"id": name, "kind": "assistant_text", "markdown": name} for name in ("b-2", "b-1", "b0")]
+        with patch.object(blocks, "_GENERATION_KEY", b"fixture"), patch.object(
+            blocks, "_transcript", return_value=(rows, None, {"source": "fixture"})
+        ):
+            token = blocks.generation("buildbox", "pane-7", "fixture", rows[-1])
+            msg = {"type": "read_history", "request_id": "history-1", "host_id": "buildbox",
+                   "pane_id": "pane-7", "before": "b0", "source_generation": token, "block_limit": 1}
+            self.assert_contract("read_history", msg)
+            self.assert_contract("pane_history", blocks.history_response(msg))
+            self.assert_contract("command_error_invalid_cursor", blocks.history_response({**msg, "before": "missing"}))
+
+    def test_dashboard_resync(self):
+        class Socket:
+            async def send(self, raw):
+                self.frame = json.loads(raw)
+
+        socket = Socket()
+        msg = {"type": "refresh_dashboard", "request_id": "dashboard-1"}
+        self.assert_contract("refresh_dashboard", msg)
+        with patch.object(herdr_relay.state, "clients", {socket}), patch.object(
+            herdr_relay.state, "snapshot_requests", {socket: msg["request_id"]}
+        ):
+            asyncio.run(herdr_relay.transport.broadcast(
+                {"type": "agents", "agents": [], "hosts": [], "projects": [], "project_roots": [],
+                 "catalogs": [], "operations": []}, refreshes=herdr_relay.state.snapshot_requests.copy()
+            ))
+        self.assert_contract("agents_resync", socket.frame)
+
     def test_agents_snapshot(self):
         agents = [{
             "pane_id": "pane-7",

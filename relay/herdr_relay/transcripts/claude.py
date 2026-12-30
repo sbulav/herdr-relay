@@ -230,7 +230,7 @@ def summarize_tool(inp):
     return ""
 
 
-def transcript_to_blocks(jsonl_text, limit=config.TRANSCRIPT_BLOCK_LIMIT):
+def transcript_to_blocks(jsonl_text, limit=config.TRANSCRIPT_BLOCK_LIMIT, split_result=None):
     """Map a Claude Code JSONL transcript into a list of OutputBlock dicts."""
     blocks = []
     tool_blocks = {}
@@ -324,7 +324,10 @@ def transcript_to_blocks(jsonl_text, limit=config.TRANSCRIPT_BLOCK_LIMIT):
                                 spoken_index = index
                             spoken.append(item["text"].strip())
                     elif item.get("type") == "tool_result":
-                        tool = tool_blocks.get(item.get("tool_use_id"))
+                        result_id = item.get("tool_use_id")
+                        tool = tool_blocks.get(result_id)
+                        if split_result and result_id and _stable_id(rec, index, f"result:{result_id}") == split_result:
+                            tool = None
                         body = item.get("content")
                         if isinstance(body, list):
                             body = "\n".join(
@@ -347,7 +350,6 @@ def transcript_to_blocks(jsonl_text, limit=config.TRANSCRIPT_BLOCK_LIMIT):
                             # fell outside the window. Keep that evidence as a standalone block
                             # instead of silently losing the agent's response.
                             preview = body.splitlines()[0][:200] if body else "error"
-                            result_id = item.get("tool_use_id")
                             orphan = add(
                                 "tool", rec, index, f"result:{result_id}" if result_id else None,
                                 label="Tool result", text=preview, result=body[:_RESULT_LIMIT],

@@ -3686,20 +3686,39 @@ class OpenCodeStoreTests(unittest.TestCase):
         self.assertTrue(blocks[0]["error"])
         self.assertEqual(blocks[0]["result"], "command failed")
 
+    def build_tools(self, layout, tools):
+        self.db_path = os.path.join(os.path.dirname(self.db_path), layout + ".db")
+        if layout == "v1":
+            db = sqlite3.connect(self.db_path)
+            try:
+                db.executescript(self.V1_SCHEMA)
+                db.execute("INSERT INTO session VALUES ('s', '/repo', NULL, 1)")
+                db.execute("INSERT INTO message VALUES ('m', 's', ?, 1)", (json.dumps({"role":"assistant"}),))
+                db.executemany("INSERT INTO part VALUES (?, 'm', ?, ?)",
+                               [(str(i), json.dumps(tool), i) for i, tool in enumerate(tools)])
+                db.commit()
+            finally:
+                db.close()
+        else:
+            self.build(self.V2_SCHEMA + self.PART_SCHEMA, sessions=[("s", None, "/repo", 1)],
+                       messages=[("m", "s", "assistant", 1, {"content": tools})],
+                       parts=[("m", "s", i, t) for i, t in enumerate(tools)] if layout == "parts" else ())
+
     def test_newest_results_fit_a_shared_escaped_json_byte_budget(self):
-        tools = [dict(type="tool", id=str(i), name="shell",
+        tools = [dict(type="tool", id=str(i), name="shell", tool="shell",
                       state=dict(status="completed", content=[dict(type="text", text="я" * 5000)]))
                  for i in range(40)]
-        tools.insert(0, dict(type="tool", id="small", name="shell", state=dict(status="error", error="denied")))
-        self.build(self.V2_SCHEMA, sessions=[("s", None, "/repo", 1)],
-                   messages=[("m", "s", "assistant", 1, {"content": tools})])
-        document, blocks = self.blocks("s")
-        self.assertLessEqual(json.dumps(document).count("\\u044f") * 6, 65536)
-        self.assertEqual(blocks[-1]["result"], "я" * 4000)
-        self.assertEqual(blocks[0]["result"], "denied")
-        self.assertTrue(blocks[1]["result_truncated"])
-        self.assertEqual(blocks[1]["result"], "")
-        self.assertEqual(len(blocks), len(tools))
+        tools.insert(0, dict(type="tool", id="small", name="shell", tool="shell", state=dict(status="error", error="denied")))
+        for layout in ("v1", "inline", "parts"):
+            with self.subTest(layout=layout):
+                self.build_tools(layout, tools)
+                document, blocks = self.blocks("s")
+                self.assertLessEqual(json.dumps(document).count("\\u044f") * 6, 65536)
+                self.assertEqual(blocks[-1]["result"], "я" * 4000)
+                self.assertEqual(blocks[0]["result"], "denied")
+                self.assertTrue(blocks[1]["result_truncated"])
+                self.assertEqual(blocks[1]["result"], "")
+                self.assertEqual(len(blocks), len(tools))
 
     def test_outcomes_across_both_store_formats(self):
         states = [
@@ -3713,24 +3732,9 @@ class OpenCodeStoreTests(unittest.TestCase):
         ]
         for layout in ("v1", "inline", "parts"):
             with self.subTest(layout=layout):
-                self.db_path = os.path.join(os.path.dirname(self.db_path), layout + ".db")
                 tools = [dict(id=str(n), type="tool", name="shell", tool="shell", state=state)
                          for n, state in enumerate(states)]
-                if layout == "v1":
-                    db = sqlite3.connect(self.db_path)
-                    try:
-                        db.executescript(self.V1_SCHEMA)
-                        db.execute("INSERT INTO session VALUES ('s', '/repo', NULL, 1)")
-                        db.execute("INSERT INTO message VALUES ('m', 's', ?, 1)", (json.dumps({"role":"assistant"}),))
-                        db.executemany("INSERT INTO part VALUES (?, 'm', ?, ?)",
-                                       [(str(i), json.dumps(tool), i) for i, tool in enumerate(tools)])
-                        db.commit()
-                    finally:
-                        db.close()
-                else:
-                    self.build(self.V2_SCHEMA + self.PART_SCHEMA, sessions=[("s", None, "/repo", 1)],
-                               messages=[("m", "s", "assistant", 1, {"content": tools})],
-                               parts=[("m", "s", i, t) for i, t in enumerate(tools)] if layout == "parts" else ())
+                self.build_tools(layout, tools)
                 _, blocks = self.blocks("s")
                 self.assertEqual(blocks[0]["result"], "ok")
                 self.assertEqual(blocks[1]["result"], "")

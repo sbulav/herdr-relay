@@ -221,7 +221,7 @@ def _row_key(item, line):
     return hashlib.sha256(line.encode("utf-8")).hexdigest()[:24]
 
 
-def rollout_to_blocks(jsonl_text, limit=config.TRANSCRIPT_BLOCK_LIMIT):
+def rollout_to_blocks(jsonl_text, limit=config.TRANSCRIPT_BLOCK_LIMIT, split_result=None):
     """Map a Codex rollout into a list of OutputBlock dicts."""
     blocks = []
     tool_blocks = {}
@@ -272,6 +272,8 @@ def rollout_to_blocks(jsonl_text, limit=config.TRANSCRIPT_BLOCK_LIMIT):
             body, failed = _output(item)
             call_id = item.get("call_id")
             tool = tool_blocks.get(call_id) if isinstance(call_id, str) else None
+            if split_result == f"c:{key}":
+                tool = None
             if tool is not None:
                 if body:
                     tool["result"] = body[:_RESULT_LIMIT]

@@ -29,13 +29,18 @@ def _merge_pushed_identity(mapping, key, identifier, label, field):
     mapping[key] = (identifier, label or "")
 
 
-async def broadcast(msg):
+async def broadcast(msg, *, refreshes=None):
     data = json.dumps(msg)
     dead = set()
     # Disconnect cleanup mutates state.clients while send() yields to the event loop.
     for ws in state.clients.copy():
         try:
-            await ws.send(data)
+            request = refreshes.get(ws) if refreshes else None
+            if request and state.snapshot_requests.get(ws) is request:
+                state.snapshot_requests.pop(ws)
+                await ws.send(json.dumps({**msg, "request_id": request}))
+            else:
+                await ws.send(data)
         except (ConnectionClosedError, ConnectionClosedOK):
             dead.add(ws)
         except Exception:
@@ -158,13 +163,25 @@ async def _refresh_woken_catalog(host_id):
 
 
 async def _poll_once():
-    generation = state.discovery_generation
+    # A request arriving during discovery belongs to the next poll.
+    refreshes = state.snapshot_requests.copy()
+    before = state.known_pane_keys.copy()
     agents, hosts = await herdr.get_all_agents()
-    if state.discovery_generation != generation:
-        # A hook may have made a no-ref sibling ambiguous after its host
-        # answered. Never reinstate that older route, even for one cycle.
-        wake_poll_loop()
-        return
+    discovered = state.known_pane_keys - before
+    if discovered:
+        # A hook may have invalidated directory-based routing during the
+        # gather. Re-probe those hosts once without paying for every slow
+        # host again. Never publish over a discovery that remains unconfirmed.
+        affected = {key[0] for key in discovered}
+        records = [host for host in herdr.configured_host_records() if host["id"] in affected]
+        fresh, probes = await herdr.gather_host_agents(records)
+        confirmed = {(a["host_id"], a["pane_id"]) for a in fresh}
+        if state.known_pane_keys - before != discovered or not discovered <= confirmed:
+            wake_poll_loop()
+            return
+        agents = [a for a in agents if a.get("host_id") not in affected] + fresh
+        updates = {host["host_id"]: host for host in probes}
+        hosts = [updates.get(host["host_id"], host) for host in hosts]
     seen_keys = set()
     for agent in agents:
         if not isinstance(agent, dict) or not isinstance(agent.get("pane_id"), str):
@@ -248,14 +265,18 @@ async def _poll_once():
     # removes stale agents after every remote host goes offline.
     project_frame = projects.public_snapshot()
     recovery = operations.public_recovery()
-    await broadcast({
+    snapshot = {
         "type": "agents", "agents": protocol.public_agents(agents),
         "hosts": hosts,
         "projects": project_frame["projects"],
         "project_roots": project_frame["roots"],
         "operations": recovery,
         **catalogs.public_frame(),
-    })
+    }
+    if refreshes:
+        await broadcast(snapshot, refreshes=refreshes)
+    else:
+        await broadcast(snapshot)
     _refresh_woken_catalogs(hosts)
     # Pace the next cycle (#19). Any of these means the next two seconds could
     # carry something a client needs promptly; none of them means nobody is
@@ -364,19 +385,19 @@ async def _poll_once():
     for key, result in zip(watchers, pane_results):
         if isinstance(result, Exception):
             continue
-        blocks, sig = result
-        if blocks is None:
-            continue
-        pid = key[1]
-        frame = {"type": "pane_content", "pane_id": pid, "host_id": key[0], "output_blocks": blocks}
-        protocol.add_pane_metadata(frame, pid, key[0])
-        payload = json.dumps(frame)
+        payload = None
         for ws in watchers[key]:
             if state.subscriptions.get(ws) != key or not state.route_current(key, routes[key]):
                 continue
+            blocks, sig = state.live_window(ws, key, routes[key], *result)
             stream_key = (id(ws), key[0], key[1])
-            if state.stream_sigs.get(stream_key) == sig:
+            if blocks is None or state.stream_sigs.get(stream_key) == sig:
                 continue
+            if payload is None:
+                frame = {"type": "pane_content", "pane_id": key[1], "host_id": key[0], "output_blocks": blocks}
+                transcripts.blocks.add_history_cursor(frame, sig)
+                protocol.add_pane_metadata(frame, key[1], key[0])
+                payload = json.dumps(frame)
             state.stream_sigs[stream_key] = sig
             try:
                 await ws.send(payload)
