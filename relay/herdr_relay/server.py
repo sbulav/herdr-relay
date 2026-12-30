@@ -256,6 +256,22 @@ async def handle_client(ws):
                 log.warning("Rate limited %s from %s (%s)", msg_type, ip, device)
                 audit("rate_limited", ip, device, pane_id, f"type={msg_type}")
                 await ws.send(json.dumps(ratelimit.rejection(msg_type, request_id)))
+            elif msg_type in ("refresh_dashboard", "read_history"):
+                if not isinstance(request_id, str) or not projects.REQUEST_ID_RE.fullmatch(request_id):
+                    await ws.send(json.dumps(protocol.command_error(None, "INVALID_REQUEST", "request_id is required")))
+                elif msg_type == "refresh_dashboard":
+                    state.snapshot_requests[ws] = request_id
+                    transport.wake_poll_loop()
+                else:
+                    key = state.resolve(msg.get("host_id"), msg.get("pane_id"))
+                    route = state.pane_cwd_map.get(key)
+                    try:
+                        response = await asyncio.to_thread(transcripts.blocks.history_response, msg)
+                        if response["type"] == "pane_history" and not state.route_current(key, route):
+                            response = protocol.command_error(request_id, "INVALID_CURSOR", "Transcript changed. Refresh the pane.")
+                    except Exception:
+                        response = protocol.command_error(request_id, "HISTORY_UNAVAILABLE", "Transcript unavailable")
+                    await ws.send(json.dumps(response, ensure_ascii=False, separators=(",", ":")))
             elif msg_type in projects.COMMANDS:
                 response = await asyncio.to_thread(projects.handle_command, msg)
                 if response is None:
@@ -480,6 +496,7 @@ async def handle_client(ws):
                 lines = herdr._read_pane_lines(msg.get("lines"))
                 remote = state.get(state.pane_remote_map, pane_key)
                 route = state.pane_cwd_map.get(pane_key)
+                started = time.monotonic()
                 content = await asyncio.to_thread(
                     herdr.read_pane, pane_id, remote=remote, lines=lines, source=source, host_id=pane_key[0],
                 )
@@ -487,6 +504,7 @@ async def handle_client(ws):
                     await ws.send(json.dumps(protocol.error("pane changed during read")))
                     continue
                 payload = {"type": "pane_content", "pane_id": pane_id, "host_id": pane_key[0], "content": content}
+                payload["host_read_ms"] = int((time.monotonic() - started) * 1000)
                 protocol.add_pane_metadata(payload, pane_id, pane_key[0])
                 # Read either the page or the live tail once. A page is not
                 # evidence that this subscriber has received the current tail.
@@ -511,10 +529,12 @@ async def handle_client(ws):
                     else:
                         blocks, sig = await asyncio.to_thread(transcripts.blocks.pane_blocks, pane_id, host_id=pane_key[0])
                 except Exception:
-                    blocks = None
+                    blocks, sig = None, None
                 if not state.route_current(pane_key, route):
                     await ws.send(json.dumps(protocol.error("pane changed during read")))
                     continue
+                if not paged:
+                    blocks, sig = state.live_window(ws, pane_key, route, blocks, sig)
                 if blocks is not None:
                     payload["output_blocks"] = blocks
                     if paged:
@@ -524,8 +544,10 @@ async def handle_client(ws):
                             payload["output_next_cursor"] = page_meta["next_cursor"]
                         if page_meta.get("truncated"):
                             payload["output_truncated"] = True
-                    elif state.subscriptions.get(ws) == pane_key:
-                        state.stream_sigs[(id(ws), pane_key[0], pane_key[1])] = sig
+                    else:
+                        transcripts.blocks.add_history_cursor(payload, sig)
+                        if state.subscriptions.get(ws) == pane_key:
+                            state.stream_sigs[(id(ws), pane_key[0], pane_key[1])] = sig
                 await ws.send(json.dumps(payload))
                 current = state.get(state.pane_dialogs, pane_key)
                 if current is not None or state.get(state.last_statuses, pane_key) == "blocked":
@@ -583,9 +605,13 @@ async def handle_client(ws):
                         blocks, sig = await asyncio.to_thread(transcripts.blocks.pane_blocks, pane_id, host_id=pane_key[0])
                     except Exception:
                         blocks, sig = None, None
-                    if blocks is not None and state.route_current(pane_key, route):
+                    if not state.route_current(pane_key, route):
+                        continue
+                    blocks, sig = state.live_window(ws, pane_key, route, blocks, sig)
+                    if blocks is not None:
                         state.stream_sigs[(id(ws), pane_key[0], pane_id)] = sig
                         payload = {"type": "pane_content", "pane_id": pane_id, "host_id": pane_key[0], "output_blocks": blocks}
+                        transcripts.blocks.add_history_cursor(payload, sig)
                         protocol.add_pane_metadata(payload, pane_id, pane_key[0])
                         await ws.send(json.dumps(payload))
             elif msg_type == "unsubscribe_pane":
@@ -718,9 +744,11 @@ async def handle_client(ws):
         duration = int(time.monotonic() - connected_at)
         log.info("Client disconnected: ip=%s device=%s duration=%ds", ip, device, duration)
         state.clients.discard(ws)
+        state.snapshot_requests.pop(ws, None)
         state.subscriptions.pop(ws, None)
-        for key in [k for k in state.stream_sigs if k[0] == id(ws)]:
-            state.stream_sigs.pop(key, None)
+        for windows in (state.stream_sigs, state.window_routes):
+            for key in [k for k in windows if k[0] == id(ws)]:
+                windows.pop(key, None)
 
 
 def require_auth_token():

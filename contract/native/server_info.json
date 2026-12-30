@@ -1,8 +1,10 @@
 {
   "acknowledged_input": true,
+  "dashboard_resync": true,
   "durable_start": true,
+  "history_only": true,
   "max_prompt_chars": 16384,
   "min_client": 3,
-  "relay_version": "0.9.10",
+  "relay_version": "0.9.11",
   "type": "server_info"
 }

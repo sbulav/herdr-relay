@@ -1,0 +1,9 @@
+{
+  "before": "b0",
+  "block_limit": 1,
+  "host_id": "buildbox",
+  "pane_id": "pane-7",
+  "request_id": "history-1",
+  "source_generation": "8960018bf089b6321f6b0bf71d8ae6f5.4a98a6484ea53f282f28c50f14f23dd8",
+  "type": "read_history"
+}

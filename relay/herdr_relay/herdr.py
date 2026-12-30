@@ -676,7 +676,10 @@ def _probe_result(value, active_agent_count):
 
 
 async def get_all_agents():
-    records = configured_host_records()
+    return await gather_host_agents(configured_host_records())
+
+
+async def gather_host_agents(records):
     results = await asyncio.gather(*(
         asyncio.to_thread(
             get_agents_from_host,

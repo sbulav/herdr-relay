@@ -1,0 +1,19 @@
+{
+  "before": "b0",
+  "host_id": "buildbox",
+  "next_source_generation": "8960018bf089b6321f6b0bf71d8ae6f5.35f7a948400fe206d3958508696f4375",
+  "output_blocks": [
+    {
+      "id": "b-1",
+      "kind": "assistant_text",
+      "markdown": "b-1"
+    }
+  ],
+  "output_has_more": true,
+  "output_next_cursor": "b-1",
+  "output_total": 3,
+  "pane_id": "pane-7",
+  "request_id": "history-1",
+  "source_generation": "8960018bf089b6321f6b0bf71d8ae6f5.4a98a6484ea53f282f28c50f14f23dd8",
+  "type": "pane_history"
+}

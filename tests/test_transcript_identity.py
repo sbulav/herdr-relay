@@ -301,3 +301,147 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
             await transport._poll_once()
         self.assertIsNone(self.read("original"))
         self.assertEqual(state.resolve("lab", "new"), ("lab", "new"))
+    async def test_switch_during_store_failure_clears_old_window_once(self):
+        class Socket:
+            windows = []
+
+            async def send(self, raw):
+                frame = json.loads(raw)
+                if frame["type"] == "pane_content":
+                    self.windows.append([block["markdown"] for block in frame["output_blocks"]])
+
+        ws = Socket()
+        state.subscriptions[ws] = ("lab", "original")
+        await transport._poll_once()
+        with patch.object(config, "OPENCODE_DB", config.OPENCODE_DB + ".missing"):
+            await transport._poll_once()
+            self.assertEqual(ws.windows, [["original"]])
+            self.rows[2]["agent_session"]["value"] = "recent"
+            await transport._poll_once()
+            await transport._poll_once()
+            self.assertEqual(ws.windows, [["original"], []])
+        await transport._poll_once()
+        self.assertEqual(ws.windows, [["original"], [], ["recent"]])
+
+    async def test_read_without_subscription_clears_on_session_switch_during_outage(self):
+        class Socket:
+            frames = []
+
+            async def __aiter__(socket):
+                read = json.dumps(dict(type="read_pane", pane_id="original", host_id="lab"))
+                yield read
+                with patch.object(config, "OPENCODE_DB", config.OPENCODE_DB + ".missing"):
+                    yield read
+                    self.rows[2]["agent_session"]["value"] = "recent"
+                    await transport._poll_once()
+                    yield read
+                yield read
+
+            async def send(socket, raw):
+                frame = json.loads(raw)
+                if frame["type"] == "pane_content":
+                    socket.frames.append(frame.get("output_blocks"))
+
+        ws = Socket()
+        with patch.object(herdr, "read_pane", return_value="terminal"):
+            await server.handle_client(ws)
+        self.assertEqual(ws.frames[0][0]["markdown"], "original")
+        self.assertEqual(ws.frames[1:3], [None, []])
+        self.assertEqual(ws.frames[3][0]["markdown"], "recent")
+
+    async def test_poll_retries_only_the_host_with_a_new_pane(self):
+        lab = herdr.configured_host_records()[0]
+        other = dict(lab, id="other")
+        calls = []
+
+        def observe(**kwargs):
+            host = kwargs["host_id"]
+            calls.append(host)
+            return ([dict(host_id=host, pane_id="new", agent="opencode", status="idle")]
+                    if host == "lab" and calls.count("lab") > 1 else []), {}
+
+        original = asyncio.to_thread
+        pushed = False
+
+        async def thread(fn, *args, **kwargs):
+            nonlocal pushed
+            result = await original(fn, *args, **kwargs)
+            if fn == observe and kwargs["host_id"] == "lab" and not pushed:
+                pushed = True
+                state.discover_pane(("lab", "new"), "", "opencode", None)
+            return result
+
+        with (patch.object(herdr, "configured_host_records", return_value=[lab, other]),
+              patch.object(herdr, "get_agents_from_host", observe), patch.object(asyncio, "to_thread", thread)):
+            await transport._poll_once()
+        self.assertEqual(calls.count("lab"), 2)
+        self.assertEqual(calls.count("other"), 1)
+        self.assertEqual(state.pane_statuses[("lab", "new")], "idle")
+
+    async def test_opencode_directory_sibling_cannot_invalidate_raw_reads(self):
+        del self.rows[2]["agent_session"]
+        await transport._poll_once()
+        key = ("lab", "original")
+        route = state.pane_cwd_map[key]
+        state.discover_pane(("lab", "new"), "/lab/solo", "opencode", None)
+        self.assertTrue(state.route_current(key, route))
+        self.rows.append(dict(self.rows[2], pane_id="new"))
+        await transport._poll_once()
+        self.assertTrue(state.route_current(key, route))
+
+    async def test_invalid_unicode_in_history_does_not_hide_other_blocks(self):
+        blocks = [{"id": "early", "markdown": "ok"}, {"id": "t", "result": chr(0xd83d)},
+                  {"id": "a", "markdown": "answer " + chr(0xdc00)}]
+        page, total, _, _ = transcripts.blocks.paginate_blocks(blocks)
+        self.assertEqual(total, 3)
+        self.assertEqual(page[0], blocks[0])
+        self.assertEqual(page[1]["result"], "�")
+        self.assertEqual(page[2]["markdown"], "answer �")
+        json.dumps(page, ensure_ascii=False).encode("utf-8")
+
+    async def test_invalid_page_requests_have_errors_with_or_without_a_ref(self):
+        class Socket:
+            sent = []
+
+            async def __aiter__(socket):
+                for invalid in (dict(before=42), dict(max_bytes="invalid"), dict(block_limit=[])):
+                    yield json.dumps(dict(type="read_pane", host_id="lab", pane_id="original", **invalid))
+
+            async def send(socket, raw):
+                socket.sent.append(json.loads(raw))
+
+        for ref in (dict(kind="id", value="original"), None):
+            self.rows[2]["agent_session"] = ref
+            await transport._poll_once()
+            ws = Socket()
+            ws.sent = []
+            with patch.object(herdr, "read_pane", return_value="raw"):
+                await server.handle_client(ws)
+            self.assertEqual([f["type"] for f in ws.sent if f["type"] in ("error", "pane_content")],
+                             ["error"] * 3)
+
+    async def test_invalid_session_clears_and_ssh_failure_omits(self):
+        class Socket:
+            sent = []
+
+            async def send(socket, raw):
+                frame = json.loads(raw)
+                if frame["type"] == "pane_content":
+                    socket.sent.append(frame["output_blocks"])
+
+        ws = Socket()
+        state.subscriptions[ws] = ("lab", "original")
+        await transport._poll_once()
+        self.rows[2]["agent_session"]["value"] = "../unsafe"
+        with patch.object(transcripts.opencode, "read_opencode") as store:
+            await transport._poll_once()
+            await transport._poll_once()
+            store.assert_not_called()
+        self.assertEqual(ws.sent[1:], [[]])
+        self.rows[2]["agent_session"]["value"] = "original"
+        await transport._poll_once()
+        self.assertEqual(ws.sent[2][0]["markdown"], "original")
+        with patch.object(transcripts.opencode.subprocess, "run") as ssh:
+            ssh.return_value.returncode = 1
+            self.assertIsNone(transcripts.opencode.read_opencode("original", remote="buildbox"))
+            ssh.assert_called_once()

@@ -28,6 +28,7 @@ pane_session_refs = {}  # (host_id, pane_id) -> valid ref or None for an invalid
 pane_cwd_map = {}      # (host_id, pane_id) -> (cwd, agent, remote, ambiguous agent/cwd)
 subscriptions = {}     # ws -> (host_id, pane_id) the client is currently viewing
 stream_sigs = {}       # (id(ws), host_id, pane_id) -> signature of the last blocks pushed
+window_routes = {}     # last nonempty OpenCode window delivered to each client and pane
 known_panes = set()    # legacy pane-id index; authoritative keys live in known_pane_keys
 known_pane_keys = set()
 pane_hosts = {}        # pane_id -> set of host IDs currently exposing it
@@ -47,18 +48,19 @@ pane_activity_titles = {}  # (host_id, pane_id) -> bounded current activity titl
 pane_statuses = {}  # (host_id, pane_id) -> latest observed status for live metadata
 
 
+# One outstanding read per socket. Coalesce repeated pulls before the next host discovery.
+snapshot_requests = {}
 AMBIGUOUS = object()
 
 # The event loop publishes routing data. Transcript workers take a snapshot
 # under this lock, then do all filesystem and SSH work outside it.
 _route_lock = threading.Lock()
 NO_REF = object()
-discovery_generation = 0
 
 
 def publish_pane_routes(agents):
     counts = Counter((a.get("remote"), a["cwd"], a["agent"]) for a in agents
-                     if a.get("agent") in ("claude", "opencode") and a.get("cwd"))
+                     if a.get("agent") == "claude" and a.get("cwd"))
     routes = {}
     refs = {}
     by_pane = {}
@@ -82,6 +84,9 @@ def publish_pane_routes(agents):
             key = stream[1:]
             if key not in routes or routes[key] is not pane_cwd_map.get(key):
                 stream_sigs.pop(stream, None)
+        for stream in list(window_routes):
+            if stream[1:] not in routes:
+                window_routes.pop(stream)
         known_pane_keys.clear()
         known_pane_keys.update(routes)
         pane_hosts.clear()
@@ -93,14 +98,12 @@ def publish_pane_routes(agents):
 
 
 def discover_pane(key, cwd, harness, remote):
-    global discovery_generation
     # A hook cannot establish an exact session or unambiguous directory.
     # Withhold structured output until the next complete poll.
     with _route_lock:
-        discovery_generation += 1
         # Also retire any sibling relying on a now-ambiguous cwd.
         for other, route in pane_cwd_map.items():
-            if other not in pane_session_refs and route == (cwd, harness, remote, False):
+            if harness == "claude" and other not in pane_session_refs and route == (cwd, harness, remote, False):
                 pane_cwd_map[other] = (cwd, harness, remote, True)
         known_pane_keys.add(key)
         pane_hosts.setdefault(key[1], set()).add(key[0])
@@ -117,6 +120,25 @@ def transcript_route(host_id, pane_id):
 def route_current(key, route):
     with _route_lock:
         return key in known_pane_keys and pane_cwd_map.get(key) is route
+
+
+def live_window(ws, key, route, blocks, signature):
+    """Clear a superseded window once, even if the new lookup failed.
+
+    Called on the event loop after route validation. A page is never a live
+    window. A read failure on an unchanged route preserves the last good data.
+    """
+    stream = (id(ws), *key)
+    if blocks is None:
+        previous = window_routes.get(stream)
+        if previous is not None and previous is not route:
+            window_routes.pop(stream)
+            return [], "opencode-reset"
+    elif blocks and route is not None and route[1] == "opencode":
+        window_routes[stream] = route
+    else:
+        window_routes.pop(stream, None)
+    return blocks, signature
 
 
 def pane_key(host_id, pane_id):

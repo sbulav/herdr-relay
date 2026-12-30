@@ -36,6 +36,8 @@ INPUT_COMMANDS = frozenset({"respond", "respond_dialog", "send_keys", "send_text
 # added rather than the day someone remembers this file.
 HOST_COMMANDS = frozenset({
     "read_pane",
+    "read_history",
+    "refresh_dashboard",
     "subscribe_pane",
     "catalog_refresh",
     "create_tab",
