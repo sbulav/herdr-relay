@@ -658,7 +658,9 @@ Every output block has `id` and `kind`. Fields after those depend on `kind`.
 | `message_id` | string | Optional | Provider message identity, used by native clients to group blocks into turns. |
 | `turn_id` | string | Optional | Coarser provider turn/request identity. |
 | `timestamp` | integer | Optional | Provider event time as epoch milliseconds. |
-| `result` | string | Optional | Bounded folded tool-result text. |
+| `result` | string | Optional | Bounded folded tool-result text. For OpenCode, only an explicit completion or failure produces a result. An empty string can indicate a successful call without text. |
+| `result_truncated` | boolean | Optional | Tool text exceeded the preview limit (4,000 characters per OpenCode call, with 64 KiB of JSON-escaped preview text shared across the newest results). An empty result with this flag set means the preview did not fit. The budget is applied before pagination, so older calls can lose their preview as more results arrive. |
+| `error` | boolean | Optional | An explicit tool failure, even when there is no result text. |
 | `diff_revision` | string | Optional | Stable identity for the file-edit diff rendering. |
 | `diff_clipped` | boolean | Optional | The diff body was clipped by the relay's block budget. |
 
