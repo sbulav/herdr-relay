@@ -80,7 +80,7 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_ref_cannot_use_directory_fallback(self):
         self.rows[2]["agent_session"]["value"] = "../bad"
         await transport._poll_once()
-        self.assertIsNone(self.read("original"))
+        self.assertEqual(transcripts.blocks.pane_blocks("original", host_id="lab")[0], [])
 
     async def test_same_id_replaced_while_raw_read_is_in_flight(self):
         import threading
@@ -215,6 +215,9 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         await transport._poll_once()
         await transport._poll_once()
         self.rows[2]["agent_session"] = dict(kind="id", value="recent")
+        with patch.object(transcripts.opencode, "read_opencode", return_value=None):
+            await transport._poll_once()
+        self.assertEqual(ws.windows, [["original"], []])  # A failed read is not a new window.
         await transport._poll_once()
         self.assertEqual(ws.windows, [["original"], [], ["recent"]])
 

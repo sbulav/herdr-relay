@@ -3824,6 +3824,8 @@ class OpenCodeStoreTests(unittest.TestCase):
 
         with patch.object(herdr_relay.transcripts.opencode.subprocess, "run", side_effect=ssh):
             remote = herdr_relay.transcripts.opencode.read_opencode("ses_live", remote="buildbox")
+            missing = herdr_relay.transcripts.opencode.read_opencode("ses_missing", remote="buildbox")
+        self.assertEqual(missing, {"session_id": "ses_missing", "updated": None, "rows": []})
         self.assertTrue(captured["command"].startswith("python3 -c "))
         self.assertEqual(remote, json.loads(json.dumps(local)))
 
