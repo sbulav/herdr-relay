@@ -100,7 +100,7 @@ def generation(host_id, pane_id, source, anchor):
     # A wider JSONL read can see a call that the tail missed. Preserve the
     # standalone result boundary for that request rather than folding it away.
     split = anchor.get("kind") == "tool" and anchor.get("label") == "Tool result"
-    if anchor.get("kind") == "tool" and not split:
+    if anchor.get("kind") in ("tool", "diff") and not split:
         # Appending a result or evicting an old preview must not change the
         # identity of the call. Claude and Codex append previews to text too.
         dynamic = {"result", "result_truncated", "error"}
@@ -226,6 +226,7 @@ def pane_block_page(pane_id, limit=config.TRANSCRIPT_BLOCK_LIMIT, before=None,
         block_limit=config.TRANSCRIPT_HISTORY_BLOCK_LIMIT,
         max_bytes=config.TRANSCRIPT_HISTORY_MAX_BYTES,
         host_id=host_id,
+        split_result=before if isinstance(before, str) and (":result:" in before or before.startswith("c:")) else None,
     )
     if blocks is None:
         return None, signature, {"total": 0, "has_more": False, "next_cursor": None, **(meta or {})}

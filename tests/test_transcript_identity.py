@@ -451,9 +451,10 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
             ssh.assert_called_once()
 
     async def test_real_jsonl_cut_between_tool_call_and_result_is_pageable(self):
-        for agent in ("claude", "codex"):
+        for agent, name in (("claude", "shell"), ("claude", "Write"), ("codex", "shell")):
             session_id = "00000000-0000-4000-8000-000000000001"
-            use = dict(type="tool_use", name="shell", id="call", input={"command": "pwd"})
+            args = {"file_path": "a.py", "content": "x"} if name == "Write" else {"command": "pwd"}
+            use = dict(type="tool_use", name=name, id="call", input=args)
             result = dict(type="tool_result", tool_use_id="call", content="answer")
             rows = [
                 dict(type="assistant", uuid="first", message=dict(content="earlier")),
@@ -484,7 +485,11 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
                                source_generation=sig.generation, block_limit=1)
                 page = transcripts.blocks.history_response(request)
                 self.assertEqual(page["type"], "pane_history", agent)
-                self.assertEqual(page["output_blocks"][0]["kind"], "tool")
+                self.assertEqual(page["output_blocks"][0]["kind"], "diff" if name == "Write" else "tool")
                 request.update(before=page["output_next_cursor"], source_generation=page["next_source_generation"])
                 page = transcripts.blocks.history_response(request)
                 self.assertEqual(page["output_blocks"][0]["markdown"], "earlier")
+                legacy, _, _ = transcripts.blocks.pane_block_page(
+                    "original", host_id="lab", before=tail[0]["id"], max_bytes=1,
+                )
+                self.assertEqual(len(legacy), 1)
