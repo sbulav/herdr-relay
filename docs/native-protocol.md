@@ -682,8 +682,11 @@ subscribed to that `pane_id`, and only when the transcript signature changes.
 Internal Herdr session references are never exposed. The relay binds them to the
 pane harness, validates Claude and Codex session UUIDs, constrains explicit
 transcript paths and Codex rollouts to the configured store root, and returns no
-blocks when an exact reference is missing. A Codex rollout is found from its
-session UUID alone, never from a pane's working directory.
+blocks when a supplied reference is invalid or its session cannot be found.
+Codex and OpenCode require an exact session ID. A new OpenCode pane can send
+terminal content before its first prompt. Once Herdr reports the ID and the
+store has messages, existing subscribers receive structured blocks automatically.
+Only Claude can use an unambiguous working directory when no reference was supplied.
 
 ### `command_ack`
 

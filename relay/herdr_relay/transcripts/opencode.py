@@ -15,8 +15,8 @@ from .. import config
 from . import claude
 
 
-def read_session(db, cwd, session_id, limit, result_limit=4000):
-    """The newest top-level OpenCode session in cwd (or session_id) and its last parts.
+def read_session(db, session_id, limit, result_limit=4000):
+    """The specified OpenCode session and its last parts.
 
     Rows are ``[role, message_id, time_created, part_id, part]``, oldest first.
     OpenCode 2.x keeps sessions in ``session_v2`` and each message's parts in
@@ -34,16 +34,9 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     v2 = "session_v2" in tables
     session_table = "session_v2" if v2 else "session"
-    if session_id:
-        session = db.execute(
-            "SELECT id, time_updated FROM " + session_table + " WHERE id = ?", (session_id,)
-        ).fetchone()
-    else:
-        session = db.execute(
-            "SELECT id, time_updated FROM " + session_table + " "
-            "WHERE directory = ? AND parent_id IS NULL "
-            "ORDER BY time_updated DESC LIMIT 1", (cwd,)
-        ).fetchone()
+    session = db.execute(
+        "SELECT id, time_updated FROM " + session_table + " WHERE id = ?", (session_id,)
+    ).fetchone()
     if not session:
         return None
     session_id, updated = session
@@ -148,7 +141,8 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
         elif message_id in stored_parts:
             parts = [decode(part) for part in stored_parts[message_id]]
         else:
-            parts = data.get("content") if isinstance(data.get("content"), list) else []
+            content = data.get("content")
+            parts = content if isinstance(content, list) else []
         for ordinal, part in enumerate(parts):
             if not isinstance(part, dict):
                 continue
@@ -165,11 +159,11 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
     return bounded(rows[-limit:])
 
 
-def _read_opencode_local(db_path, cwd, session_id=None):
+def _read_opencode_local(db_path, session_id):
     db_uri = "file:" + os.path.expanduser(db_path) + "?mode=ro"
     db = sqlite3.connect(db_uri, uri=True, timeout=2)
     try:
-        return read_session(db, cwd, session_id, config.TRANSCRIPT_BLOCK_LIMIT * 4)
+        return read_session(db, session_id, config.TRANSCRIPT_BLOCK_LIMIT * 4)
     finally:
         db.close()
 
@@ -178,24 +172,24 @@ REMOTE_SCRIPT = (
     "import json, os, sqlite3, sys\n"
     + inspect.getsource(read_session)
     + "\ndb = sqlite3.connect('file:' + os.path.expanduser(sys.argv[1]) + '?mode=ro', uri=True, timeout=2)\n"
-    "document = read_session(db, sys.argv[2], sys.argv[4], int(sys.argv[3]))\n"
+    "document = read_session(db, sys.argv[2], int(sys.argv[3]))\n"
     "if document:\n"
     "    print(json.dumps(document))\n"
 )
 
 
-def read_opencode(cwd, remote=None, session_id=None):
-    """Read bounded structured parts for the newest OpenCode session in cwd."""
-    if not cwd and not session_id:
+def read_opencode(session_id, remote=None):
+    """Read bounded structured parts for the specified OpenCode session."""
+    if not session_id:
         return None
     if not remote:
         try:
-            return _read_opencode_local(config.OPENCODE_DB, cwd, session_id)
+            return _read_opencode_local(config.OPENCODE_DB, session_id)
         except Exception:
             return None
     remote_cmd = " ".join([
         "python3", "-c", shlex.quote(REMOTE_SCRIPT), shlex.quote(config.OPENCODE_DB),
-        shlex.quote(cwd or ""), str(config.TRANSCRIPT_BLOCK_LIMIT * 4), shlex.quote(session_id or ""),
+        shlex.quote(session_id), str(config.TRANSCRIPT_BLOCK_LIMIT * 4),
     ])
     try:
         result = subprocess.run(
@@ -251,7 +245,8 @@ def opencode_to_blocks(document, limit=config.TRANSCRIPT_BLOCK_LIMIT):
                 message_id=message_id, timestamp=timestamp,
                 _stable_id=f"o:{part_id}" if part_id else None)
         elif role == "assistant" and part_type == "tool":
-            tool_state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            state = part.get("state")
+            tool_state = state if isinstance(state, dict) else {}
             # OpenCode tool parts carry the same input dict shape as Claude's tool_use.
             summary = claude.summarize_tool(tool_state.get("input")) or str(tool_state.get("title") or "")[:200]
             outcome = {}
