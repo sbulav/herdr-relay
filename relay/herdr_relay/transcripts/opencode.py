@@ -97,7 +97,6 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
             cost = len(json.dumps(preview)) - 2 if remaining else 0
             if not remaining or cost > remaining:
                 preview = ""
-                remaining = 0
             else:
                 remaining -= cost
             state[field] = preview
