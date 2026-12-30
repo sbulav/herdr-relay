@@ -204,3 +204,17 @@ class TranscriptIdentityTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(transcripts.blocks, "pane_blocks", stale):
             await server.handle_client(ws)
         self.assertNotIn("pane_content", [frame["type"] for frame in ws.sent])
+
+    async def test_poll_cannot_undo_a_sibling_discovered_during_gather(self):
+        del self.rows[2]["agent_session"]
+        await transport._poll_once()
+        stale = await herdr.get_all_agents()
+
+        async def gather():
+            state.discover_pane(("lab", "new"), "/lab/solo", "opencode", None)
+            return stale
+
+        with patch.object(herdr, "get_all_agents", gather):
+            await transport._poll_once()
+        self.assertIsNone(self.read("original"))
+        self.assertEqual(state.resolve("lab", "new"), ("lab", "new"))

@@ -53,6 +53,7 @@ AMBIGUOUS = object()
 # under this lock, then do all filesystem and SSH work outside it.
 _route_lock = threading.Lock()
 NO_REF = object()
+discovery_generation = 0
 
 
 def publish_pane_routes(agents):
@@ -92,9 +93,11 @@ def publish_pane_routes(agents):
 
 
 def discover_pane(key, cwd, harness, remote):
+    global discovery_generation
     # A hook cannot establish an exact session or unambiguous directory.
     # Withhold structured output until the next complete poll.
     with _route_lock:
+        discovery_generation += 1
         # Also retire any sibling relying on a now-ambiguous cwd.
         for other, route in pane_cwd_map.items():
             if other not in pane_session_refs and route == (cwd, harness, remote, False):

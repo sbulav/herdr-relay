@@ -158,7 +158,13 @@ async def _refresh_woken_catalog(host_id):
 
 
 async def _poll_once():
+    generation = state.discovery_generation
     agents, hosts = await herdr.get_all_agents()
+    if state.discovery_generation != generation:
+        # A hook may have made a no-ref sibling ambiguous after its host
+        # answered. Never reinstate that older route, even for one cycle.
+        wake_poll_loop()
+        return
     seen_keys = set()
     for agent in agents:
         if not isinstance(agent, dict) or not isinstance(agent.get("pane_id"), str):

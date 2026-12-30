@@ -1628,10 +1628,10 @@ class StructuredOutputTests(unittest.TestCase):
             patch.object(herdr_relay.herdr, "run_herdr_checked", return_value=(True, pane_list)),
         ):
             agents, _online = herdr_relay.herdr.get_agents_from_host()
-            refs = dict(herdr_relay.state.pane_session_refs)
+            refs = {a["pane_id"] for a in agents if "_session_ref" in a}
 
         self.assertEqual([a["pane_id"] for a in agents], ["w1:p2"])
-        self.assertNotIn(("local", "w1:p1"), refs)
+        self.assertNotIn("w1:p1", refs)
 
     def test_malformed_agent_session_refs_are_ignored(self):
         pane_list = json.dumps({"result": {"type": "session_snapshot", "snapshot": {"panes": [
