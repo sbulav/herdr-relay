@@ -3676,6 +3676,29 @@ class OpenCodeStoreTests(unittest.TestCase):
             document = herdr_relay.transcripts.opencode.read_opencode(cwd, session_id=session_id)
         return document, herdr_relay.transcripts.opencode.opencode_to_blocks(document)
 
+    def test_v2_structured_error_wins_over_partial_output(self):
+        tool = {"type": "tool", "id": "call", "name": "shell",
+                "state": {"status": "error", "error": {"message": "command failed"},
+                          "content": [{"type": "text", "text": "partial"}]}}
+        self.build(self.V2_SCHEMA, sessions=[("s", None, "/repo", 1)],
+                   messages=[("m", "s", "assistant", 1, {"content": [tool]})])
+        _, blocks = self.blocks()
+        self.assertTrue(blocks[0]["error"])
+        self.assertEqual(blocks[0]["result"], "command failed")
+
+    def test_newest_results_fit_a_shared_escaped_json_byte_budget(self):
+        tools = [dict(type="tool", id=str(i), name="shell",
+                      state=dict(status="completed", content=[dict(type="text", text="я" * 5000)]))
+                 for i in range(40)]
+        self.build(self.V2_SCHEMA, sessions=[("s", None, "/repo", 1)],
+                   messages=[("m", "s", "assistant", 1, {"content": tools})])
+        document, blocks = self.blocks()
+        self.assertLessEqual(json.dumps(document).count("\\u044f") * 6, 65536)
+        self.assertEqual(blocks[-1]["result"], "я" * 4000)
+        self.assertTrue(blocks[0]["result_truncated"])
+        self.assertEqual(blocks[0]["result"], "")
+        self.assertEqual(len(blocks), len(tools))
+
     def test_outcomes_across_both_store_formats(self):
         states = [
             {"status": "completed", "output": "ok", "content": [{"type": "text", "text": "ok"}]},

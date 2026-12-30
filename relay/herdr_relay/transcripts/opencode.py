@@ -66,9 +66,11 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
         reduced["status"] = status
         field = "error" if status == "error" else "output"
         value = state.get(field)
+        if status == "error" and isinstance(value, dict):
+            value = value.get("message")
         if isinstance(value, str):
             reduced[field] = value[:result_limit + 1]
-        elif isinstance(state.get("content"), list):
+        elif status == "completed" and isinstance(state.get("content"), list):
             text = ""
             for item in state["content"]:
                 if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
@@ -77,6 +79,31 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
                         break
             reduced[field] = text[:result_limit + 1]
         return reduced
+
+    def bounded(rows):
+        # Bound the extra preview text across the entire SSH response, before
+        # transport. Both hops use JSON with ASCII escaping by default.
+        remaining = 64 * 1024
+        for row in reversed(rows):
+            part = row[-1]
+            if not isinstance(part, dict) or part.get("type") != "tool":
+                continue
+            state = part["state"]
+            field = "error" if state.get("status") == "error" else "output"
+            text = state.get(field)
+            if not text:
+                continue
+            preview = text[:result_limit]
+            cost = len(json.dumps(preview)) - 2 if remaining else 0
+            if not remaining or cost > remaining:
+                preview = ""
+                remaining = 0
+            else:
+                remaining -= cost
+            state[field] = preview
+            if preview != text:
+                state["result_truncated"] = True
+        return {"session_id": session_id, "updated": updated, "rows": rows}
 
     if not v2:
         rows = [list(row) for row in db.execute(
@@ -93,7 +120,7 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
                 row[-1] = {"type": "tool", "tool": part.get("tool"),
                            "state": compact(state if isinstance(state, dict) else {})}
         rows.reverse()
-        return {"session_id": session_id, "updated": updated, "rows": rows}
+        return bounded(rows)
 
     # Each message holds several parts, so the newest `limit` messages always
     # cover the newest `limit` parts.
@@ -136,7 +163,7 @@ def read_session(db, cwd, session_id, limit, result_limit=4000):
                 "type": part.get("type"), "text": part.get("text"),
                 "tool": part.get("name"), "state": compact(state),
             }])
-    return {"session_id": session_id, "updated": updated, "rows": rows[-limit:]}
+    return bounded(rows[-limit:])
 
 
 def _read_opencode_local(db_path, cwd, session_id=None):
@@ -237,7 +264,7 @@ def opencode_to_blocks(document, limit=config.TRANSCRIPT_BLOCK_LIMIT):
                     outcome["error"] = True
                 if isinstance(value, str):
                     outcome["result"] = value[:claude._RESULT_LIMIT]
-                    outcome["result_truncated"] = len(value) > claude._RESULT_LIMIT
+                    outcome["result_truncated"] = tool_state.get("result_truncated") is True or len(value) > claude._RESULT_LIMIT
                 elif not failed:
                     outcome["result"] = ""
             add("tool", **outcome, label=part.get("tool") or "tool", text=summary, role="tool",
